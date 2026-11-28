@@ -1,4 +1,5 @@
 #include "s3.h"
+#include <ctype.h>
 
 void construct_shell_prompt(char shell_prompt[])
 {
@@ -272,21 +273,37 @@ int command_with_pipe(char *line)
     return find_separator(line, '|') != NULL;
 }
 
-static int command_is_subshell(char *line, int *start, int *end){
+/* Find the matching outer parenthesis, leaving any redirection suffix intact.
+ * Return -1 for an unterminated group, 0 for a normal command, 1 for a group. */
+static int command_is_subshell(char *line, int *start, int *end)
+{
     int i = 0;
-    while (line[i]==' '){
-        i++;
+    while (isspace((unsigned char)line[i])) i++;
+    if (line[i] != '(') return 0;
+
+    *start = i;
+    int depth = 0;
+    char quote = 0;
+    for (; line[i] != '\0'; i++) {
+        char c = line[i];
+        if (c == '\\' && quote != '\'' && line[i + 1] != '\0') {
+            i++;
+            continue;
+        }
+        if (quote != 0) {
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '\'' || c == '"') quote = c;
+        else if (c == '(') depth++;
+        else if (c == ')' && --depth == 0) {
+            *end = i;
+            return 1;
+        }
     }
-    int j = (int)strlen(line) - 1;
-    while (j>i && line[j]==' '){
-        j--;
-    }
-    if (line[i]=='(' && line[j] == ')'){
-        *start = i;
-        *end = j;
-        return 1;
-    }
-    return 0;
+
+    fprintf(stderr, "s3: unterminated subshell\n");
+    return -1;
 }
 
 struct PipelineCommand {
@@ -308,11 +325,35 @@ int prepare_pipeline(char *commands[],
 
         parsed[i].subshell = NULL;
         int start, end;
-        if (command_is_subshell(parsed[i].text, &start, &end)) {
+        int grouped = command_is_subshell(parsed[i].text, &start, &end);
+        if (grouped < 0) return 0;
+        if (grouped) {
             parsed[i].text[end] = '\0';
             parsed[i].subshell = &parsed[i].text[start + 1];
             parsed[i].redir_type = REDIR_NONE;
             parsed[i].filename = NULL;
+
+            char *inner = parsed[i].subshell;
+            while (isspace((unsigned char)*inner)) inner++;
+            if (*inner == '\0') {
+                fprintf(stderr, "s3: empty subshell\n");
+                return 0;
+            }
+
+            /* Parse only the suffix: inner commands retain their own redirects. */
+            if (!parse_command(&parsed[i].text[end + 1],
+                               parsed[i].args, &parsed[i].argsc)) return 0;
+            if (parsed[i].argsc != 0) {
+                enum RedirType extra_type;
+                if (parsed[i].argsc != 2 ||
+                    find_redirection(parsed[i].args, parsed[i].argsc,
+                                     &parsed[i].redir_type) != 0 ||
+                    find_redirection(parsed[i].args + 1, 1, &extra_type) != -1) {
+                    fprintf(stderr, "s3: expected one redirection after subshell\n");
+                    return 0;
+                }
+                parsed[i].filename = parsed[i].args[1];
+            }
             continue;
         }
 
@@ -364,6 +405,34 @@ int prepare_pipeline(char *commands[],
     }
 
     return 1;
+}
+
+/* Called only in a child, after its pipeline connections are installed. */
+static void redirect_stream(enum RedirType type, char *filename)
+{
+    if (type == REDIR_NONE) return;
+    int fd;
+    if (type == REDIR_IN)
+        fd = open(filename, O_RDONLY);                            // <
+    else if (type == REDIR_OUT)
+        fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC, 0644);  // >  overwrite
+    else
+        fd = open(filename, O_WRONLY | O_CREAT | O_APPEND, 0644); // >> append
+
+    if (fd < 0)
+    {
+        perror(filename);
+        _exit(1);
+    }
+
+    int slot = (type == REDIR_IN) ? STDIN_FILENO : STDOUT_FILENO;
+    if (dup2(fd, slot) < 0) {
+        perror("dup2");
+        close(fd);
+        _exit(1);
+    }
+    close(fd);      // don't need the extra fd anymore
+
 }
 
 void launch_pipeline(char *line)
@@ -437,6 +506,7 @@ void launch_pipeline(char *line)
             /* The pipeline child already has its input/output connected.
              * Execute grouped commands here without reloading the shell. */
             if (parsed[i].subshell != NULL) {
+                redirect_stream(parsed[i].redir_type, parsed[i].filename);
                 run_batch(parsed[i].subshell);
                 _exit(0);
             }
@@ -481,29 +551,8 @@ void launch_pipeline(char *line)
 
 void child_with_redirection(char *args[], int argsc, enum RedirType type, char *filename)
 {
-    int fd;
-    if (type == REDIR_IN)
-        fd = open(filename, O_RDONLY);                            // <
-    else if (type == REDIR_OUT)
-        fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC, 0644);  // >  overwrite
-    else
-        fd = open(filename, O_WRONLY | O_CREAT | O_APPEND, 0644); // >> append
-
-    if (fd < 0)
-    {
-        perror(filename);
-        exit(1);
-    }
-
-    int slot = (type == REDIR_IN) ? STDIN_FILENO : STDOUT_FILENO;
-    if (dup2(fd, slot) < 0) {
-        perror("dup2");
-        close(fd);
-        exit(1);
-    }
-    close(fd);      // don't need the extra fd anymore
-
-    child(args, argsc); // exec keeps the redirected slots
+    redirect_stream(type, filename);
+    child(args, argsc);
 }
 
 void launch_program_with_redirection(char *args[], int argsc)
@@ -546,26 +595,6 @@ void launch_program_with_redirection(char *args[], int argsc)
 }
 
 
-static void launch_subshell(char *line, int start, int end)
-{
-    pid_t pid = fork();
-
-    if (pid < 0) {
-        perror("fork");
-        return;
-    }
-
-    if (pid == 0) {
-        line[end] = '\0';
-        char *inner = &line[start + 1];
-
-        run_batch(inner);
-        _exit(0);
-    }
-
-    waitpid(pid, NULL, 0);
-}
-
 static void run_command(char *line){
     char *args[MAX_ARGS];
     int argsc;
@@ -576,9 +605,11 @@ static void run_command(char *line){
     }
 
     int start, end;
-    int i = command_is_subshell(line, &start, &end);
-    if (i == 1){
-        launch_subshell(line, start, end);
+    int grouped = command_is_subshell(line, &start, &end);
+    if (grouped < 0) return;
+    if (grouped) {
+        /* Reuse the same grouped-command handling for a single pipeline stage. */
+        launch_pipeline(line);
         return;
     }
 
