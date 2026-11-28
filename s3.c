@@ -540,11 +540,24 @@ void launch_program_with_redirection(char *args[], int argsc)
 }
 
 
-static void launch_subshell(char *line, int start, int end){
-    line[end] = '\0';
-    char *inner = &line[start + 1];
-    char *sub_args[] =  {"/proc/self/exe", inner, NULL};
-    launch_program(sub_args, 2);
+static void launch_subshell(char *line, int start, int end)
+{
+    pid_t pid = fork();
+
+    if (pid < 0) {
+        perror("fork");
+        return;
+    }
+
+    if (pid == 0) {
+        line[end] = '\0';
+        char *inner = &line[start + 1];
+
+        run_batch(inner);
+        _exit(0);
+    }
+
+    waitpid(pid, NULL, 0);
 }
 
 static void run_command(char *line){
