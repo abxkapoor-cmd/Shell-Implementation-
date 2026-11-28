@@ -103,7 +103,15 @@ with tempfile.TemporaryDirectory() as directory:
         '(exit) ; echo parent survived\n',
         'pwd ; (cd / ; pwd) ; pwd\n',
 
-        '(echo a ; echo b) | wc -l\n',
+        '(echo a ; echo b) | wc -l\n',        '(echo hello) | wc -c\n',
+        'echo hello | (cat)\n',
+        '(echo hello) | (cat) | wc -c\n',
+        'echo hi | (cat ; (echo nested)) | wc -l\n',
+        '(seq 1 50000) | (cat) | wc -l\n',
+        'yes | (cat) | head -n 1\n',
+        'pwd ; (cd / ; pwd) | cat ; pwd\n',
+        '(echo "a;b|c") | cat\n',
+
         'echo hi | (cat ; echo there)\n',
         '((echo a ; echo b) ; echo c)\n',
         '( ( (echo deep) ) )\n',

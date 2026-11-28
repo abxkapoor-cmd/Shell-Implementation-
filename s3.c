@@ -296,6 +296,7 @@ struct PipelineCommand {
     pid_t pid;
     enum RedirType redir_type;
     char *filename;
+    char *subshell;
 };
 
 int prepare_pipeline(char *commands[],
@@ -305,13 +306,11 @@ int prepare_pipeline(char *commands[],
     for (int i = 0; i < count; i++) {
         strcpy(parsed[i].text, commands[i]);
 
+        parsed[i].subshell = NULL;
         int start, end;
-        if (command_is_subshell(parsed[i].text, &start, &end)){
+        if (command_is_subshell(parsed[i].text, &start, &end)) {
             parsed[i].text[end] = '\0';
-            parsed[i].args[0] = "/proc/self/exe";
-            parsed[i].args[1] = &parsed[i].text[start + 1];
-            parsed[i].args[2] = NULL;
-            parsed[i].argsc = 2;
+            parsed[i].subshell = &parsed[i].text[start + 1];
             parsed[i].redir_type = REDIR_NONE;
             parsed[i].filename = NULL;
             continue;
@@ -434,6 +433,13 @@ void launch_pipeline(char *line)
             if (previous_read != -1) close(previous_read);
             if (next_pipe[0] != -1) close(next_pipe[0]);
             if (next_pipe[1] != -1) close(next_pipe[1]);
+
+            /* The pipeline child already has its input/output connected.
+             * Execute grouped commands here without reloading the shell. */
+            if (parsed[i].subshell != NULL) {
+                run_batch(parsed[i].subshell);
+                _exit(0);
+            }
 
             if (parsed[i].redir_type == REDIR_NONE) {
                 child(parsed[i].args, parsed[i].argsc);
