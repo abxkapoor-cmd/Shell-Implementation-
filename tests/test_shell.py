@@ -171,4 +171,45 @@ with tempfile.TemporaryDirectory() as directory:
         assert result.stderr, (text, 'expected error')
         assert result.stdout == 'survived\n', (text, result.stdout)
         passed += 1
+# The input limit is 1023 bytes, plus the terminating null byte.
+# Boundary commands must execute in full, with or without a final newline.
+with tempfile.TemporaryDirectory() as directory:
+    for size in [1022, 1023]:
+        command = 'echo ' + 'x' * (size - len('echo '))
+        expected = 'x' * (size - len('echo ')) + '\n'
+        for ending in ['', '\n']:
+            result = run(command + ending, directory)
+            assert result.returncode == 0 and not result.stderr, result
+            assert result.stdout == expected, result
+            passed += 1
+        result = subprocess.run([shell, command], text=True, capture_output=True,
+                                cwd=directory, timeout=5)
+        assert result.returncode == 0 and not result.stderr, result
+        assert result.stdout == expected, result
+        passed += 1
+
+    oversized = [
+        'echo ' + 'x' * (1024 - len('echo ')),
+        'echo ' + 'x' * 2000,
+        'echo "' + 'x' * 2000 + '"',
+        '(echo ' + 'x' * 2000 + ')',
+        'echo ' + 'x' * 2000 + ' | cat',
+        'echo should-not-run > marker ; echo ' + 'x' * 2000,
+        'echo ' + 'x' * 8192,
+    ]
+    for command in oversized:
+        for ending in ['', '\necho survived\n']:
+            result = run(command + ending, directory)
+            assert result.returncode == 0, result
+            assert result.stdout == ('survived\n' if ending else ''), result
+            assert result.stderr == 's3: command line too long\n', result
+            assert not list(Path(directory).iterdir()), 'truncated command executed'
+            passed += 1
+        result = subprocess.run([shell, command], text=True, capture_output=True,
+                                cwd=directory, timeout=5)
+        assert result.returncode == 1 and not result.stdout, result
+        assert result.stderr == 's3: command line too long\n', result
+        assert not list(Path(directory).iterdir()), 'oversized batch partly executed'
+        passed += 1
+
 print(f'{passed} checks passed')

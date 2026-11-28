@@ -14,6 +14,17 @@ void construct_shell_prompt(char shell_prompt[])
              "[%s s3]$ ", directory);
 }
 
+/* All command buffers reserve MAX_LINE bytes for the original input,
+ * including its terminating null character. Check before copying or splitting. */
+int command_line_fits(const char *line)
+{
+    if (strlen(line) >= MAX_LINE) {
+        fprintf(stderr, "s3: command line too long\n");
+        return 0;
+    }
+    return 1;
+}
+
 ///Prints a shell prompt and reads input from the user
 int read_command_line(char line[])
 {
@@ -51,6 +62,9 @@ static char append_operator[] = ">>";
 int parse_command(char line[], char *args[], int *argsc)
 {
     char source[MAX_LINE];
+    *argsc = 0;
+    args[0] = NULL;
+    if (!command_line_fits(line)) return 0;
     strcpy(source, line);
     char *read = source;
     char *write = line;
@@ -321,6 +335,7 @@ int prepare_pipeline(char *commands[],
                      int count)
 {
     for (int i = 0; i < count; i++) {
+        if (!command_line_fits(commands[i])) return 0;
         strcpy(parsed[i].text, commands[i]);
 
         parsed[i].subshell = NULL;
@@ -437,6 +452,7 @@ static void redirect_stream(enum RedirType type, char *filename)
 
 void launch_pipeline(char *line)
 {
+    if (!command_line_fits(line)) return;
     char *commands[MAX_LINE];
 
     int count = split_pipeline(line, commands, MAX_LINE, '|');
@@ -624,6 +640,7 @@ static void run_command(char *line){
 }
 
 void run_batch(char *line){
+    if (!command_line_fits(line)) return;
     char *pieces[MAX_ARGS];
     int count = split_pipeline(line, pieces, MAX_ARGS, ';');
     if (count == -1){

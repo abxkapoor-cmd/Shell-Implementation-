@@ -43,6 +43,7 @@ static inline void reap()
 }
 
 ///Shell I/O and related functions (add more as appropriate)
+int command_line_fits(const char *line);
 int read_command_line(char line[]);
 void construct_shell_prompt(char shell_prompt[]);
 int parse_command(char line[], char *args[], int *argsc);
