@@ -1,32 +1,50 @@
-
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 
-shell = str(Path(os.environ.get('S3', './build/s3')).resolve())
+shell = str(Path(os.environ.get('S3',
+'./build/s3')).resolve())
 passed = 0
 
 
 def run(text, cwd):
-    return subprocess.run([shell], input=text, text=True, capture_output=True,
-                          cwd=cwd, timeout=5)
+    return subprocess.run(
+        [shell],
+        input=text,
+        text=True,
+        capture_output=True,
+        cwd=cwd,
+        timeout=5,
+    )
 
 
 def compare(text, cwd):
     global passed
-    # Run each shell from the same clean path, and compare file contents too.
+    # compare output and files with bash
     with tempfile.TemporaryDirectory(dir=cwd) as case_directory:
-        expected = subprocess.run(['bash'], input=text, text=True,
-                                  capture_output=True, cwd=case_directory, timeout=5)
-        expected_files = {p.name: p.read_bytes()
-                          for p in Path(case_directory).iterdir() if p.is_file()}
+        expected = subprocess.run(
+            ['bash'],
+            input=text,
+            text=True,
+            capture_output=True,
+            cwd=case_directory,
+            timeout=5,
+        )
+        expected_files = {
+            p.name: p.read_bytes()
+            for p in Path(case_directory).iterdir()
+            if p.is_file()
+        }
         for path in Path(case_directory).iterdir():
             path.unlink()
 
         actual = run(text, case_directory)
-        actual_files = {p.name: p.read_bytes()
-                        for p in Path(case_directory).iterdir() if p.is_file()}
+        actual_files = {
+            p.name: p.read_bytes()
+            for p in Path(case_directory).iterdir()
+            if p.is_file()
+        }
         assert actual.stdout == expected.stdout, (text, actual.stdout, expected.stdout)
         assert actual.returncode == 0, (text, actual.stderr)
         assert not actual.stderr, (text, actual.stderr)
@@ -89,8 +107,6 @@ with tempfile.TemporaryDirectory() as directory:
         'echo "a\\qb"\n',
         'exit\necho should-not-run\n',
 
-
-
         'echo a; echo b; echo c\n',
         'echo a;echo b\n',
         'false ; echo runs anyway\n',
@@ -98,7 +114,7 @@ with tempfile.TemporaryDirectory() as directory:
         'echo a ;\n',
         'echo hi | cat ; echo after\n',
         'echo a > out ; echo b >> out ; cat < out\n',
-             
+
         'echo before ; (echo inside) ; echo after\n',
         '(exit) ; echo parent survived\n',
         'pwd ; (cd / ; pwd) ; pwd\n',
@@ -122,7 +138,8 @@ with tempfile.TemporaryDirectory() as directory:
         'pwd ; (cd / ; pwd) > out ; pwd\n',
         '\t(echo tabbed) > out\n',
         '(echo hello)\t>out\t\n',
-        '(echo a ; echo b) | wc -l\n',        '(echo hello) | wc -c\n',
+        '(echo a ; echo b) | wc -l\n',
+        '(echo hello) | wc -c\n',
         'echo hello | (cat)\n',
         '(echo hello) | (cat) | wc -c\n',
         'echo hi | (cat ; (echo nested)) | wc -l\n',
@@ -140,7 +157,8 @@ with tempfile.TemporaryDirectory() as directory:
     ]:
         compare(text, directory)
     for text in [
-        'echo hi >\n',        '(echo hello) >\n',
+        'echo hi >\n',
+        '(echo hello) >\n',
         'echo hello | (cat) >\n',
         '(echo hello) > > out\n',
         '(echo hello) > out >> other\n',
@@ -150,7 +168,8 @@ with tempfile.TemporaryDirectory() as directory:
         '(echo hello) > missing-directory/out\n',
         '(cat) < missing-file\n',
 
-        '| cat\n', 'echo hello |\n',
+        '| cat\n',
+        'echo hello |\n',
         'echo hello | | cat\n',
         'echo hello | cat |\n',
         'echo hello | cat >\n',
@@ -161,29 +180,38 @@ with tempfile.TemporaryDirectory() as directory:
         'echo hello | cat | echo "unfinished\n',
 
         'nonexistent-pipeline-program | cat\n',
-        'echo "unfinished\n', 'echo trailing\\\n',
-        'echo hi > > out\n', 'echo hi > out > other\n',
+        'echo "unfinished\n',
+        'echo trailing\\\n',
+        'echo hi > > out\n',
+        'echo hi > out > other\n',
         'echo ' + 'x ' * 130 + '\n',
         'echo ' + 'x' * 1100 + '\n',
-        'cat < missing-file\n', 'missing-program-for-s3-test\n',
+        'cat < missing-file\n',
+        'missing-program-for-s3-test\n',
     ]:
         result = run(text + 'echo survived\n', directory)
         assert result.stderr, (text, 'expected error')
         assert result.stdout == 'survived\n', (text, result.stdout)
         passed += 1
-# The input limit is 1023 bytes, plus the terminating null byte.
-# Boundary commands must execute in full, with or without a final newline.
+
+# check commands around the length limit
 with tempfile.TemporaryDirectory() as directory:
     for size in [1022, 1023]:
         command = 'echo ' + 'x' * (size - len('echo '))
         expected = 'x' * (size - len('echo ')) + '\n'
-        for ending in ['', '\n']:
+        for ending in ['',
+        '\n']:
             result = run(command + ending, directory)
             assert result.returncode == 0 and not result.stderr, result
             assert result.stdout == expected, result
             passed += 1
-        result = subprocess.run([shell, command], text=True, capture_output=True,
-                                cwd=directory, timeout=5)
+        result = subprocess.run(
+            [shell, command],
+            text=True,
+            capture_output=True,
+            cwd=directory,
+            timeout=5,
+        )
         assert result.returncode == 0 and not result.stderr, result
         assert result.stdout == expected, result
         passed += 1
@@ -198,15 +226,21 @@ with tempfile.TemporaryDirectory() as directory:
         'echo ' + 'x' * 8192,
     ]
     for command in oversized:
-        for ending in ['', '\necho survived\n']:
+        for ending in ['',
+        '\necho survived\n']:
             result = run(command + ending, directory)
             assert result.returncode == 0, result
             assert result.stdout == ('survived\n' if ending else ''), result
             assert result.stderr == 's3: command line too long\n', result
             assert not list(Path(directory).iterdir()), 'truncated command executed'
             passed += 1
-        result = subprocess.run([shell, command], text=True, capture_output=True,
-                                cwd=directory, timeout=5)
+        result = subprocess.run(
+            [shell, command],
+            text=True,
+            capture_output=True,
+            cwd=directory,
+            timeout=5,
+        )
         assert result.returncode == 1 and not result.stdout, result
         assert result.stderr == 's3: command line too long\n', result
         assert not list(Path(directory).iterdir()), 'oversized batch partly executed'

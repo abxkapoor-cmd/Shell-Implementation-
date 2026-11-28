@@ -17,7 +17,7 @@ int setup_interrupt_handling(void)
     struct sigaction action = {0};
     action.sa_handler = handle_interrupt;
     sigemptyset(&action.sa_mask);
-    /* Do not restart fgets: Ctrl+C must discard the current input line. */
+    // let ctrl+c cancel input
     if (sigaction(SIGINT, &action, NULL) == -1) {
         perror("sigaction");
         return 0;
@@ -44,12 +44,10 @@ void construct_shell_prompt(char shell_prompt[])
         return;
     }
 
-    snprintf(shell_prompt, MAX_PROMPT_LEN,
-             "[%s s3]$ ", directory);
+    snprintf(shell_prompt, MAX_PROMPT_LEN, "[%s s3]$ ", directory);
 }
 
-/* All command buffers reserve MAX_LINE bytes for the original input,
- * including its terminating null character. Check before copying or splitting. */
+// check length before copying a command
 int command_line_fits(const char *line)
 {
     if (strlen(line) >= MAX_LINE) {
@@ -59,7 +57,7 @@ int command_line_fits(const char *line)
     return 1;
 }
 
-///Prints a shell prompt and reads input from the user
+// read the next command
 int read_command_line(char line[])
 {
     if (interrupted) {
@@ -80,8 +78,9 @@ int read_command_line(char line[])
             putchar('\n');
             return 1;
         }
-        if (ferror(stdin))
+        if (ferror(stdin)) {
             perror("s3: input");
+        }
         return 0;
     }
     size_t n = strlen(line);
@@ -90,7 +89,8 @@ int read_command_line(char line[])
     } else if (!feof(stdin)) {
         int c = getchar();
         if (c != '\n' && c != EOF) {
-            while ((c = getchar()) != '\n' && c != EOF) {}
+            while ((c = getchar()) != '\n' && c != EOF) {
+            }
             fprintf(stderr, "s3: command line too long\n");
             line[0] = '\0';
         }
@@ -104,8 +104,7 @@ int read_command_line(char line[])
     return 1;
 }
 
-/* Token text is packed back into line. Operator tokens use stable addresses
- * so a quoted or escaped ">" remains an ordinary argument. */
+// separate operator tokens from quoted text
 static char input_operator[] = "<";
 static char output_operator[] = ">";
 static char append_operator[] = ">>";
@@ -115,45 +114,61 @@ int parse_command(char line[], char *args[], int *argsc)
     char source[MAX_LINE];
     *argsc = 0;
     args[0] = NULL;
-    if (!command_line_fits(line)) return 0;
+    if (!command_line_fits(line)) {
+        return 0;
+    }
     strcpy(source, line);
     char *read = source;
     char *write = line;
     *argsc = 0;
     while (*read) {
-        while (*read == ' ' || *read == '\t' || *read == '\r') read++;
-        if (!*read) break;
+        while (*read == ' ' || *read == '\t' || *read == '\r') {
+            read++;
+        }
+        if (!*read) {
+            break;
+        }
         if (*argsc == MAX_ARGS - 1) {
             fprintf(stderr, "s3: too many arguments\n");
             return 0;
         }
         if (*read == '<' || *read == '>') {
             char op = *read++;
-            if (op == '<') args[(*argsc)++] = input_operator;
-            else if (*read == '>') {
+            if (op == '<') {
+                args[(*argsc)++] = input_operator;
+            } else if (*read == '>') {
                 read++;
                 args[(*argsc)++] = append_operator;
-            } else args[(*argsc)++] = output_operator;
+            } else {
+                args[(*argsc)++] = output_operator;
+            }
             continue;
         }
         args[(*argsc)++] = write;
         char quote = 0;
         while (*read) {
             char c = *read;
-            if (!quote && (c == ' ' || c == '\t' || c == '\r' || c == '<' || c == '>')) break;
+            if (!quote && (c == ' ' || c == '\t' || c == '\r' || c == '<' || c == '>')) {
+                break;
+            }
             read++;
-            if (!quote && (c == '\'' || c == '"')) quote = c;
-            else if (quote && c == quote) quote = 0;
-            else if (c == '\\' && quote != '\'') {
+            if (!quote && (c == '\'' || c == '"')) {
+                quote = c;
+            } else if (quote && c == quote) {
+                quote = 0;
+            } else if (c == '\\' && quote != '\'') {
                 if (!*read) {
                     fprintf(stderr, "s3: unfinished escape\n");
                     return 0;
                 }
-                /* In double quotes, only shell-special characters lose the slash. */
-                if (quote == '"' && *read != '"' && *read != '\\' && *read != '$' && *read != '`')
+                // keep the slash before ordinary characters in double quotes
+                if (quote == '"' && *read != '"' && *read != '\\' && *read != '$' && *read != '`') {
                     *write++ = c;
+                }
                 *write++ = *read++;
-            } else *write++ = c;
+            } else {
+                *write++ = c;
+            }
         }
         if (quote) {
             fprintf(stderr, "s3: unmatched quote\n");
@@ -165,46 +180,53 @@ int parse_command(char line[], char *args[], int *argsc)
     return 1;
 }
 
-// ---------- Redirection ----------
-
-// True if the line has a < or >
+// check for an unquoted redirection
 int command_with_redirection(char line[])
 {
     char quote = 0;
     for (const char *p = line; *p; p++) {
-        if (*p == '\\' && quote != '\'' && p[1]) { p++; continue; }
-        if (quote) { if (*p == quote) quote = 0; }
-        else if (*p == '\'' || *p == '"') quote = *p;
-        else if (*p == '<' || *p == '>') return 1;
+        if (*p == '\\' && quote != '\'' && p[1]) {
+            p++;
+            continue;
+        }
+        if (quote) {
+            if (*p == quote) {
+                quote = 0;
+            }
+        } else if (*p == '\'' || *p == '"') {
+            quote = *p;
+        } else if (*p == '<' || *p == '>') {
+            return 1;
+        }
     }
     return 0;
 }
 
-// Returns index of the operator (-1 if none), sets *type to which one
-// e.g. "sort > out.txt" -> returns 1, type = REDIR_OUT
+// find the operator and its type or return -1
 int find_redirection(char *args[], int argsc, enum RedirType *type)
 {
-    for (int i = 0; i < argsc; i++)
-    {
-        if (args[i] == input_operator)  { *type = REDIR_IN;     return i; }
-        if (args[i] == output_operator)  { *type = REDIR_OUT;    return i; }
-        if (args[i] == append_operator) { *type = REDIR_APPEND; return i; }
+    for (int i = 0; i < argsc; i++) {
+        if (args[i] == input_operator) {
+            *type = REDIR_IN;
+            return i;
+        }
+        if (args[i] == output_operator) {
+            *type = REDIR_OUT;
+            return i;
+        }
+        if (args[i] == append_operator) {
+            *type = REDIR_APPEND;
+            return i;
+        }
     }
     *type = REDIR_NONE;
     return -1;
 }
 
-///Launch related functions
 void child(char *args[], int argsc)
 {
-    ///Implement this function:
-
-    ///Use execvp to load the binary
-    ///of the command specified in args[ARG_PROGNAME].
-    ///For reference, see the code in lecture 3.
-
     (void)argsc;
-    /* External programs must receive normal Ctrl+C termination behavior. */
+    // restore ctrl+c for the program
     struct sigaction action = {0};
     action.sa_handler = SIG_DFL;
     sigemptyset(&action.sa_mask);
@@ -212,19 +234,20 @@ void child(char *args[], int argsc)
         perror("sigaction");
         _exit(1);
     }
-    if (interrupted) _exit(130);
-    execvp(args[ARG_PROGNAME],args);
+    if (interrupted) {
+        _exit(130);
+    }
+    execvp(args[ARG_PROGNAME], args);
     perror(args[ARG_PROGNAME]);
     exit(1);
-
 }
 
 void launch_program(char *args[], int argsc)
 {
-    if (args[0] == NULL){
+    if (args[0] == NULL) {
         return;
     }
-    if (strcmp(args[0],"exit") == 0){
+    if (strcmp(args[0], "exit") == 0) {
         exit(0);
     }
 
@@ -263,7 +286,7 @@ void launch_program(char *args[], int argsc)
         if (chdir(directory) == -1) {
             perror("cd");
         } else {
-            // Save the old path only if the change succeeded.
+            // remember the previous directory
             strcpy(previous_directory, current_directory);
         }
 
@@ -271,14 +294,12 @@ void launch_program(char *args[], int argsc)
     }
 
     int rc = fork();
-    if (rc<0) {
+    if (rc < 0) {
         perror("fork failed");
-        return; // don't kill the shell if fork fails
-    }
-    else if (rc==0){
+        return;
+    } else if (rc == 0) {
         child(args, argsc);
-    }
-    else{
+    } else {
         wait_for_child(rc);
     }
 }
@@ -347,13 +368,17 @@ int command_with_pipe(char *line)
     return find_separator(line, '|') != NULL;
 }
 
-/* Find the matching outer parenthesis, leaving any redirection suffix intact.
- * Return -1 for an unterminated group, 0 for a normal command, 1 for a group. */
+// find the matching parenthesis
+// return 1 for a group, 0 for a normal command, -1 for an error
 static int command_is_subshell(char *line, int *start, int *end)
 {
     int i = 0;
-    while (isspace((unsigned char)line[i])) i++;
-    if (line[i] != '(') return 0;
+    while (isspace((unsigned char)line[i])) {
+        i++;
+    }
+    if (line[i] != '(') {
+        return 0;
+    }
 
     *start = i;
     int depth = 0;
@@ -365,12 +390,16 @@ static int command_is_subshell(char *line, int *start, int *end)
             continue;
         }
         if (quote != 0) {
-            if (c == quote) quote = 0;
+            if (c == quote) {
+                quote = 0;
+            }
             continue;
         }
-        if (c == '\'' || c == '"') quote = c;
-        else if (c == '(') depth++;
-        else if (c == ')' && --depth == 0) {
+        if (c == '\'' || c == '"') {
+            quote = c;
+        } else if (c == '(') {
+            depth++;
+        } else if (c == ')' && --depth == 0) {
             *end = i;
             return 1;
         }
@@ -390,18 +419,20 @@ struct PipelineCommand {
     char *subshell;
 };
 
-int prepare_pipeline(char *commands[],
-                     struct PipelineCommand parsed[],
-                     int count)
+int prepare_pipeline(char *commands[], struct PipelineCommand parsed[], int count)
 {
     for (int i = 0; i < count; i++) {
-        if (!command_line_fits(commands[i])) return 0;
+        if (!command_line_fits(commands[i])) {
+            return 0;
+        }
         strcpy(parsed[i].text, commands[i]);
 
         parsed[i].subshell = NULL;
         int start, end;
         int grouped = command_is_subshell(parsed[i].text, &start, &end);
-        if (grouped < 0) return 0;
+        if (grouped < 0) {
+            return 0;
+        }
         if (grouped) {
             parsed[i].text[end] = '\0';
             parsed[i].subshell = &parsed[i].text[start + 1];
@@ -409,20 +440,22 @@ int prepare_pipeline(char *commands[],
             parsed[i].filename = NULL;
 
             char *inner = parsed[i].subshell;
-            while (isspace((unsigned char)*inner)) inner++;
+            while (isspace((unsigned char)*inner)) {
+                inner++;
+            }
             if (*inner == '\0') {
                 fprintf(stderr, "s3: empty subshell\n");
                 return 0;
             }
 
-            /* Parse only the suffix: inner commands retain their own redirects. */
-            if (!parse_command(&parsed[i].text[end + 1],
-                               parsed[i].args, &parsed[i].argsc)) return 0;
+            // parse redirection after the closing parenthesis
+            if (!parse_command(&parsed[i].text[end + 1], parsed[i].args, &parsed[i].argsc)) {
+                return 0;
+            }
             if (parsed[i].argsc != 0) {
                 enum RedirType extra_type;
                 if (parsed[i].argsc != 2 ||
-                    find_redirection(parsed[i].args, parsed[i].argsc,
-                                     &parsed[i].redir_type) != 0 ||
+                    find_redirection(parsed[i].args, parsed[i].argsc, &parsed[i].redir_type) != 0 ||
                     find_redirection(parsed[i].args + 1, 1, &extra_type) != -1) {
                     fprintf(stderr, "s3: expected one redirection after subshell\n");
                     return 0;
@@ -432,34 +465,25 @@ int prepare_pipeline(char *commands[],
             continue;
         }
 
-        if (!parse_command(parsed[i].text,
-                           parsed[i].args,
-                           &parsed[i].argsc)) {
+        if (!parse_command(parsed[i].text, parsed[i].args, &parsed[i].argsc)) {
             return 0;
         }
 
         parsed[i].redir_type = REDIR_NONE;
         parsed[i].filename = NULL;
 
-        int redir_index = find_redirection(
-            parsed[i].args,
-            parsed[i].argsc,
-            &parsed[i].redir_type
-        );
+        int redir_index = find_redirection(parsed[i].args, parsed[i].argsc, &parsed[i].redir_type);
 
         if (redir_index != -1) {
-            if (redir_index == 0 ||
-                redir_index + 1 >= parsed[i].argsc) {
+            if (redir_index == 0 || redir_index + 1 >= parsed[i].argsc) {
                 fprintf(stderr, "s3: invalid redirection\n");
                 return 0;
             }
 
             enum RedirType extra_type;
 
-            if (find_redirection(
-                    parsed[i].args + redir_index + 1,
-                    parsed[i].argsc - redir_index - 1,
-                    &extra_type) != -1) {
+            if (find_redirection(parsed[i].args + redir_index + 1,
+                                 parsed[i].argsc - redir_index - 1, &extra_type) != -1) {
                 fprintf(stderr, "s3: only one redirection per command is supported\n");
                 return 0;
             }
@@ -482,20 +506,22 @@ int prepare_pipeline(char *commands[],
     return 1;
 }
 
-/* Called only in a child, after its pipeline connections are installed. */
+// apply file redirection after connecting the pipes
 static void redirect_stream(enum RedirType type, char *filename)
 {
-    if (type == REDIR_NONE) return;
+    if (type == REDIR_NONE) {
+        return;
+    }
     int fd;
-    if (type == REDIR_IN)
-        fd = open(filename, O_RDONLY);                            // <
-    else if (type == REDIR_OUT)
-        fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC, 0644);  // >  overwrite
-    else
+    if (type == REDIR_IN) {
+        fd = open(filename, O_RDONLY); // <
+    } else if (type == REDIR_OUT) {
+        fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC, 0644); // overwrite
+    } else {
         fd = open(filename, O_WRONLY | O_CREAT | O_APPEND, 0644); // >> append
+    }
 
-    if (fd < 0)
-    {
+    if (fd < 0) {
         perror(filename);
         _exit(1);
     }
@@ -506,13 +532,14 @@ static void redirect_stream(enum RedirType type, char *filename)
         close(fd);
         _exit(1);
     }
-    close(fd);      // don't need the extra fd anymore
-
+    close(fd); // close the original file descriptor
 }
 
 void launch_pipeline(char *line)
 {
-    if (!command_line_fits(line)) return;
+    if (!command_line_fits(line)) {
+        return;
+    }
     char *commands[MAX_LINE];
 
     int count = split_pipeline(line, commands, MAX_LINE, '|');
@@ -521,8 +548,7 @@ void launch_pipeline(char *line)
         return;
     }
 
-    struct PipelineCommand *parsed =
-        calloc(count, sizeof(struct PipelineCommand));
+    struct PipelineCommand *parsed = calloc(count, sizeof(struct PipelineCommand));
 
     if (parsed == NULL) {
         perror("pipeline allocation");
@@ -538,7 +564,9 @@ void launch_pipeline(char *line)
     int launched = 0;
 
     for (int i = 0; i < count; i++) {
-        if (interrupted) break;
+        if (interrupted) {
+            break;
+        }
         int next_pipe[2] = {-1, -1};
 
         if (i < count - 1) {
@@ -553,14 +581,18 @@ void launch_pipeline(char *line)
         if (pid < 0) {
             perror("fork");
 
-            if (next_pipe[0] != -1) close(next_pipe[0]);
-            if (next_pipe[1] != -1) close(next_pipe[1]);
+            if (next_pipe[0] != -1) {
+                close(next_pipe[0]);
+            }
+            if (next_pipe[1] != -1) {
+                close(next_pipe[1]);
+            }
 
             break;
         }
 
         if (pid == 0) {
-            // Read from the previous program, if there is one.
+            // read from the previous command
             if (previous_read != -1) {
                 if (dup2(previous_read, STDIN_FILENO) == -1) {
                     perror("dup2");
@@ -568,7 +600,7 @@ void launch_pipeline(char *line)
                 }
             }
 
-            // Write to the next program, if there is one.
+            // write to the next command
             if (next_pipe[1] != -1) {
                 if (dup2(next_pipe[1], STDOUT_FILENO) == -1) {
                     perror("dup2");
@@ -576,12 +608,17 @@ void launch_pipeline(char *line)
                 }
             }
 
-            if (previous_read != -1) close(previous_read);
-            if (next_pipe[0] != -1) close(next_pipe[0]);
-            if (next_pipe[1] != -1) close(next_pipe[1]);
+            if (previous_read != -1) {
+                close(previous_read);
+            }
+            if (next_pipe[0] != -1) {
+                close(next_pipe[0]);
+            }
+            if (next_pipe[1] != -1) {
+                close(next_pipe[1]);
+            }
 
-            /* The pipeline child already has its input/output connected.
-             * Execute grouped commands here without reloading the shell. */
+            // run the group inside this child
             if (parsed[i].subshell != NULL) {
                 redirect_stream(parsed[i].redir_type, parsed[i].filename);
                 run_batch(parsed[i].subshell);
@@ -591,17 +628,13 @@ void launch_pipeline(char *line)
             if (parsed[i].redir_type == REDIR_NONE) {
                 child(parsed[i].args, parsed[i].argsc);
             } else {
-                child_with_redirection(
-                    parsed[i].args,
-                    parsed[i].argsc,
-                    parsed[i].redir_type,
-                    parsed[i].filename
-                );
+                child_with_redirection(parsed[i].args, parsed[i].argsc, parsed[i].redir_type,
+                                       parsed[i].filename);
             }
             _exit(1);
         }
 
-        // Only the parent reaches here.
+        // save the child pid in the parent
         parsed[i].pid = pid;
         launched++;
 
@@ -641,11 +674,9 @@ void launch_program_with_redirection(char *args[], int argsc)
         launch_program(args, argsc);
         return;
     }
-    /* This stage supports one redirection per command. Reject extras rather
-     * than silently executing a different command. */
-    if (i == 0 || i + 1 >= argsc ||
-        args[i + 1] == input_operator || args[i + 1] == output_operator ||
-        args[i + 1] == append_operator) {
+    // allow one redirection per command
+    if (i == 0 || i + 1 >= argsc || args[i + 1] == input_operator ||
+        args[i + 1] == output_operator || args[i + 1] == append_operator) {
         fprintf(stderr, "s3: syntax error near redirection\n");
         return;
     }
@@ -656,8 +687,10 @@ void launch_program_with_redirection(char *args[], int argsc)
         }
     }
     char *filename = args[i + 1];
-    /* Keep ordinary arguments following the filename. */
-    for (int j = i; j + 2 <= argsc; j++) args[j] = args[j + 2];
+    // keep arguments after the filename
+    for (int j = i; j + 2 <= argsc; j++) {
+        args[j] = args[j + 2];
+    }
     argsc -= 2;
 
     int rc = fork();
@@ -665,14 +698,15 @@ void launch_program_with_redirection(char *args[], int argsc)
         perror("fork failed");
         return;
     }
-    if (rc == 0)
+    if (rc == 0) {
         child_with_redirection(args, argsc, type, filename);
-    else
+    } else {
         wait_for_child(rc);
+    }
 }
 
-
-static void run_command(char *line){
+static void run_command(char *line)
+{
     char *args[MAX_ARGS];
     int argsc;
 
@@ -683,33 +717,40 @@ static void run_command(char *line){
 
     int start, end;
     int grouped = command_is_subshell(line, &start, &end);
-    if (grouped < 0) return;
+    if (grouped < 0) {
+        return;
+    }
     if (grouped) {
-        /* Reuse the same grouped-command handling for a single pipeline stage. */
+        // run a standalone group as one pipeline stage
         launch_pipeline(line);
         return;
     }
 
     int redirected = command_with_redirection(line);
-    if (!parse_command(line, args, &argsc) || argsc == 0)
+    if (!parse_command(line, args, &argsc) || argsc == 0) {
         return;
-    if (redirected)
+    }
+    if (redirected) {
         launch_program_with_redirection(args, argsc);
-    else
+    } else {
         launch_program(args, argsc);
-    
+    }
 }
 
-void run_batch(char *line){
-    if (!command_line_fits(line)) return;
-    char *pieces[MAX_ARGS];
-    int count = split_pipeline(line, pieces, MAX_ARGS, ';');
-    if (count == -1){
+void run_batch(char *line)
+{
+    if (!command_line_fits(line)) {
         return;
     }
-    for (int i = 0; i<count; i++){
-        if (interrupted) break;
+    char *pieces[MAX_ARGS];
+    int count = split_pipeline(line, pieces, MAX_ARGS, ';');
+    if (count == -1) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        if (interrupted) {
+            break;
+        }
         run_command(pieces[i]);
     }
-
 }

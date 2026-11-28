@@ -1,7 +1,6 @@
 #ifndef _S3_H_
 #define _S3_H_
 
-///See reference for what these libraries provide
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,29 +10,27 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 
-///Constants for array sizes, defined for clarity and code readability
+// buffer sizes
 #define MAX_LINE 1024
 #define MAX_ARGS 128
 #define MAX_PROMPT_LEN 256
 
-///Enum for readable argument indices (use where required)
-enum ArgIndex
-{
+// argument positions
+enum ArgIndex {
     ARG_PROGNAME,
     ARG_1,
     ARG_2,
     ARG_3,
 };
 
-enum RedirType
-{
-    REDIR_NONE,   /// no operator
-    REDIR_IN,     /// <   read stdin from a file
-    REDIR_OUT,    /// >   write stdout to a file (overwrite)
-    REDIR_APPEND, /// >>  write stdout to a file (append)
+enum RedirType {
+    REDIR_NONE, // no operator
+    REDIR_IN, // read input
+    REDIR_OUT, // overwrite output
+    REDIR_APPEND, // append output
 };
 
-///Shell I/O and related functions (add more as appropriate)
+// shell input and signals
 int setup_interrupt_handling(void);
 void wait_for_child(pid_t pid);
 int command_line_fits(const char *line);
@@ -41,17 +38,16 @@ int read_command_line(char line[]);
 void construct_shell_prompt(char shell_prompt[]);
 int parse_command(char line[], char *args[], int *argsc);
 
-// redirection parsing
+// redirection
 int command_with_redirection(char line[]);
 void launch_program_with_redirection(char *args[], int argsc);
 void child_with_redirection(char *args[], int argsc, enum RedirType type, char *filename);
 int find_redirection(char *args[], int argsc, enum RedirType *type);
 
-
-///Child functions (add more as appropriate)
+// child execution
 void child(char *args[], int argsc);
 
-///Program launching functions (add more as appropriate)
+// command execution
 void launch_program(char *args[], int argsc);
 int command_with_pipe(char *line);
 void launch_pipeline(char *line);
