@@ -33,16 +33,9 @@ enum RedirType
     REDIR_APPEND, /// >>  write stdout to a file (append)
 };
 
-///With inline functions, the compiler replaces the function call
-///with the actual function code;
-///inline improves speed and readability; meant for short functions (a few lines).
-///the static here avoids linker errors from multiple definitions (needed with inline).
-static inline void reap()
-{
-    wait(NULL);
-}
-
 ///Shell I/O and related functions (add more as appropriate)
+int setup_interrupt_handling(void);
+void wait_for_child(pid_t pid);
 int command_line_fits(const char *line);
 int read_command_line(char line[]);
 void construct_shell_prompt(char shell_prompt[]);

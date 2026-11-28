@@ -1,5 +1,39 @@
+#define _POSIX_C_SOURCE 200809L
 #include "s3.h"
+#include <errno.h>
+#include <signal.h>
 #include <ctype.h>
+
+static volatile sig_atomic_t interrupted = 0;
+
+static void handle_interrupt(int signal_number)
+{
+    (void)signal_number;
+    interrupted = 1;
+}
+
+int setup_interrupt_handling(void)
+{
+    struct sigaction action = {0};
+    action.sa_handler = handle_interrupt;
+    sigemptyset(&action.sa_mask);
+    /* Do not restart fgets: Ctrl+C must discard the current input line. */
+    if (sigaction(SIGINT, &action, NULL) == -1) {
+        perror("sigaction");
+        return 0;
+    }
+    return 1;
+}
+
+void wait_for_child(pid_t pid)
+{
+    while (waitpid(pid, NULL, 0) == -1) {
+        if (errno != EINTR) {
+            perror("waitpid");
+            break;
+        }
+    }
+}
 
 void construct_shell_prompt(char shell_prompt[])
 {
@@ -28,6 +62,10 @@ int command_line_fits(const char *line)
 ///Prints a shell prompt and reads input from the user
 int read_command_line(char line[])
 {
+    if (interrupted) {
+        interrupted = 0;
+        putchar('\n');
+    }
     if (isatty(STDIN_FILENO)) {
         char shell_prompt[MAX_PROMPT_LEN];
         construct_shell_prompt(shell_prompt);
@@ -35,6 +73,13 @@ int read_command_line(char line[])
         fflush(stdout);
     }
     if (!fgets(line, MAX_LINE, stdin)) {
+        if (interrupted || (ferror(stdin) && errno == EINTR)) {
+            clearerr(stdin);
+            interrupted = 0;
+            line[0] = '\0';
+            putchar('\n');
+            return 1;
+        }
         if (ferror(stdin))
             perror("s3: input");
         return 0;
@@ -49,6 +94,12 @@ int read_command_line(char line[])
             fprintf(stderr, "s3: command line too long\n");
             line[0] = '\0';
         }
+    }
+    if (interrupted) {
+        clearerr(stdin);
+        interrupted = 0;
+        line[0] = '\0';
+        putchar('\n');
     }
     return 1;
 }
@@ -153,6 +204,15 @@ void child(char *args[], int argsc)
     ///For reference, see the code in lecture 3.
 
     (void)argsc;
+    /* External programs must receive normal Ctrl+C termination behavior. */
+    struct sigaction action = {0};
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, NULL) == -1) {
+        perror("sigaction");
+        _exit(1);
+    }
+    if (interrupted) _exit(130);
     execvp(args[ARG_PROGNAME],args);
     perror(args[ARG_PROGNAME]);
     exit(1);
@@ -219,7 +279,7 @@ void launch_program(char *args[], int argsc)
         child(args, argsc);
     }
     else{
-        reap();
+        wait_for_child(rc);
     }
 }
 
@@ -478,6 +538,7 @@ void launch_pipeline(char *line)
     int launched = 0;
 
     for (int i = 0; i < count; i++) {
+        if (interrupted) break;
         int next_pipe[2] = {-1, -1};
 
         if (i < count - 1) {
@@ -560,7 +621,7 @@ void launch_pipeline(char *line)
     }
 
     for (int i = 0; i < launched; i++) {
-        waitpid(parsed[i].pid, NULL, 0);
+        wait_for_child(parsed[i].pid);
     }
     free(parsed);
 }
@@ -607,7 +668,7 @@ void launch_program_with_redirection(char *args[], int argsc)
     if (rc == 0)
         child_with_redirection(args, argsc, type, filename);
     else
-        reap();
+        wait_for_child(rc);
 }
 
 
@@ -647,6 +708,7 @@ void run_batch(char *line){
         return;
     }
     for (int i = 0; i<count; i++){
+        if (interrupted) break;
         run_command(pieces[i]);
     }
 

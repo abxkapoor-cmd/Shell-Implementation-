@@ -11,6 +11,8 @@ int main(int argc, char *argv[])
         return 0;
     }
 
+    if (isatty(STDIN_FILENO) && !setup_interrupt_handling()) return 1;
+
     while (read_command_line(line)) {
         run_batch(line);
     }
