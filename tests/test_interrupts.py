@@ -1,71 +1,14 @@
 # test ctrl+c in a terminal
 import os
 from pathlib import Path
-import pty
-import select
 import signal
 import subprocess
 import tempfile
 import time
 
+from shell_terminal import Terminal
+
 shell = str(Path(os.environ.get('S3', './build/s3')).resolve())
-
-
-class Terminal:
-    def __init__(self, directory):
-        self.pid, self.fd = pty.fork()
-        if self.pid == 0:
-            os.chdir(directory)
-            os.execv(shell, [shell])
-        self.buffer = b''
-        self.expect(b's3]$ ')
-
-    def send(self, data):
-        os.write(self.fd, data)
-
-    def expect(self, marker, timeout=5):
-        deadline = time.monotonic() + timeout
-        while marker not in self.buffer:
-            remaining = deadline - time.monotonic()
-            assert remaining > 0, ('terminal timeout', marker, self.buffer)
-            if select.select([self.fd], [], [], remaining)[0]:
-                try:
-                    data = os.read(self.fd, 65536)
-                except OSError as error:
-                    raise AssertionError(('shell terminal closed', self.buffer)) from error
-                assert data, ('shell terminal closed', self.buffer)
-                self.buffer += data
-        end = self.buffer.index(marker) + len(marker)
-        output, self.buffer = self.buffer[:end], self.buffer[end:]
-        return output
-
-    def check_alive(self):
-        self.send(b'echo ALIVE\n')
-        self.expect(b'\r\nALIVE\r\n')
-        self.expect(b's3]$ ')
-
-    def close(self):
-        try:
-            self.send(b'exit\n')
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                pid, status = os.waitpid(self.pid, os.WNOHANG)
-                if pid:
-                    assert os.waitstatus_to_exitcode(status) == 0, status
-                    return
-                time.sleep(0.02)
-            raise AssertionError('shell did not exit')
-        finally:
-            # clean up if a test fails
-            try:
-                os.killpg(self.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                os.waitpid(self.pid, 0)
-            except ChildProcessError:
-                pass
-            os.close(self.fd)
 
 
 passed = 0
@@ -105,7 +48,7 @@ with tempfile.TemporaryDirectory() as directory:
         deadline = time.monotonic() + 5
         while not target.exists() or target.read_bytes() != b'READY\n':
             assert time.monotonic() < deadline, 'group did not start'
-            time.sleep(0.02)
+            terminal.drain(0.02)
         time.sleep(0.1)
         terminal.send(b'\x03')
         terminal.expect(b's3]$ ')
@@ -144,7 +87,7 @@ try:
 finally:
     try:
         os.killpg(p.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
     p.wait()
 

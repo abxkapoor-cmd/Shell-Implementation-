@@ -1,2 +1,5 @@
 build/
 .vscode/
+.s3_history
+__pycache__/
+*.pyc

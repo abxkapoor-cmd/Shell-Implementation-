@@ -153,6 +153,10 @@ with tempfile.TemporaryDirectory() as directory:
         '( ( (echo deep) ) )\n',
         '(cd .. ; pwd) ; pwd\n',
 
+        '(echo hello) > out >> other\n',
+        'echo hello | cat > out >> other\n',
+        'echo hi > out > other\n',
+
 
     ]:
         compare(text, directory)
@@ -161,7 +165,6 @@ with tempfile.TemporaryDirectory() as directory:
         '(echo hello) >\n',
         'echo hello | (cat) >\n',
         '(echo hello) > > out\n',
-        '(echo hello) > out >> other\n',
         '(echo hello) unexpected\n',
         '(echo hello\n',
         '() > out\n',
@@ -174,7 +177,6 @@ with tempfile.TemporaryDirectory() as directory:
         'echo hello | cat |\n',
         'echo hello | cat >\n',
         'echo hello | cat > > out\n',
-        'echo hello | cat > out >> other\n',
         'echo hello | cat < missing-file\n',
         'echo hello | cat > missing-directory/out\n',
         'echo hello | cat | echo "unfinished\n',
@@ -183,7 +185,6 @@ with tempfile.TemporaryDirectory() as directory:
         'echo "unfinished\n',
         'echo trailing\\\n',
         'echo hi > > out\n',
-        'echo hi > out > other\n',
         'echo ' + 'x ' * 130 + '\n',
         'echo ' + 'x' * 1100 + '\n',
         'cat < missing-file\n',

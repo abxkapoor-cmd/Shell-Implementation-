@@ -1,55 +1,45 @@
-#ifndef _S3_H_
-#define _S3_H_
+#ifndef S3_H
+#define S3_H
 
+#include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-#include <fcntl.h>
 #include <sys/types.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
+#include <termios.h>
 
-// buffer sizes
 #define MAX_LINE 1024
 #define MAX_ARGS 128
-#define MAX_PROMPT_LEN 256
+#define MAX_PROMPT_LEN 4096
 
-// argument positions
-enum ArgIndex {
-    ARG_PROGNAME,
-    ARG_1,
-    ARG_2,
-    ARG_3,
+// information shared by the input code the executor and the job code
+struct shell_state
+{
+    // these flags are one when the condition is true
+    int interactive;
+    int subshell;
+    // result of the last command and the code to use when exiting
+    int last_status;
+    int exit_requested;
+    int exit_status;
+    // separate terminal handle and the process group of the shell
+    int terminal_fd;
+    pid_t pgid;
+    struct termios terminal_modes;
+    // signal handlers set these flags and normal code checks them
+    volatile sig_atomic_t interrupted;
+    volatile sig_atomic_t children_changed;
 };
 
-enum RedirType {
-    REDIR_NONE, // no operator
-    REDIR_IN, // read input
-    REDIR_OUT, // overwrite output
-    REDIR_APPEND, // append output
-};
+extern struct shell_state shell_state;
 
-// shell input and signals
-int setup_interrupt_handling(void);
-void wait_for_child(pid_t pid);
+int shell_init(int interactive);
+void shell_cleanup(void);
 int command_line_fits(const char *line);
 int read_command_line(char line[]);
-void construct_shell_prompt(char shell_prompt[]);
-int parse_command(char line[], char *args[], int *argsc);
+int run_batch(const char *line);
+void input_init(void);
+void input_cleanup(void);
+int input_show_history(void);
+const char *const *shell_builtin_names(void);
 
-// redirection
-int command_with_redirection(char line[]);
-void launch_program_with_redirection(char *args[], int argsc);
-void child_with_redirection(char *args[], int argsc, enum RedirType type, char *filename);
-int find_redirection(char *args[], int argsc, enum RedirType *type);
-
-// child execution
-void child(char *args[], int argsc);
-
-// command execution
-void launch_program(char *args[], int argsc);
-int command_with_pipe(char *line);
-void launch_pipeline(char *line);
-void run_batch(char *line);
 #endif

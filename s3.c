@@ -1,756 +1,751 @@
 #define _POSIX_C_SOURCE 200809L
 #include "s3.h"
-#include <errno.h>
-#include <signal.h>
+#include "parser.h"
+#include "jobs.h"
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <glob.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
-static volatile sig_atomic_t interrupted = 0;
+struct shell_state shell_state;
+static char *previous_directory;
 
-static void handle_interrupt(int signal_number)
+struct expanded_command
 {
-    (void)signal_number;
-    interrupted = 1;
+    char **args;
+    size_t arg_count;
+    char **filenames;
+};
+
+static const char *const builtin_names[] = {
+    "cd", "exit", "jobs", "fg", "bg", "wait", "history", NULL,
+};
+
+// names used when completing a builtin command
+const char *const *shell_builtin_names(void)
+{
+    return builtin_names;
 }
 
-int setup_interrupt_handling(void)
+// set up the shell before reading commands
+int shell_init(int interactive)
 {
-    struct sigaction action = {0};
-    action.sa_handler = handle_interrupt;
-    sigemptyset(&action.sa_mask);
-    // let ctrl+c cancel input
-    if (sigaction(SIGINT, &action, NULL) == -1) {
-        perror("sigaction");
+    memset(&shell_state, 0, sizeof(shell_state));
+    shell_state.terminal_fd = -1;
+    shell_state.interactive = interactive;
+    if (!jobs_init())
+    {
         return 0;
+    }
+    if (interactive)
+    {
+        input_init();
     }
     return 1;
 }
 
-void wait_for_child(pid_t pid)
+// stop our jobs and release the memory used by the shell
+void shell_cleanup(void)
 {
-    while (waitpid(pid, NULL, 0) == -1) {
-        if (errno != EINTR) {
-            perror("waitpid");
-            break;
-        }
+    jobs_shutdown();
+    if (shell_state.interactive)
+    {
+        input_cleanup();
     }
+    if (shell_state.terminal_fd != -1)
+    {
+        close(shell_state.terminal_fd);
+    }
+    free(previous_directory);
+    previous_directory = NULL;
 }
 
-void construct_shell_prompt(char shell_prompt[])
-{
-    char directory[MAX_PROMPT_LEN];
-
-    if (getcwd(directory, sizeof(directory)) == NULL) {
-        strcpy(shell_prompt, "[s3]$ ");
-        return;
-    }
-
-    snprintf(shell_prompt, MAX_PROMPT_LEN, "[%s s3]$ ", directory);
-}
-
-// check length before copying a command
+// check that the command will fit before copying it
 int command_line_fits(const char *line)
 {
-    if (strlen(line) >= MAX_LINE) {
+    if (strlen(line) >= MAX_LINE)
+    {
         fprintf(stderr, "s3: command line too long\n");
         return 0;
     }
     return 1;
 }
 
-// read the next command
-int read_command_line(char line[])
+// check whether this command is handled by the shell itself
+static int is_builtin(const char *name)
 {
-    if (interrupted) {
-        interrupted = 0;
-        putchar('\n');
-    }
-    if (isatty(STDIN_FILENO)) {
-        char shell_prompt[MAX_PROMPT_LEN];
-        construct_shell_prompt(shell_prompt);
-        printf("%s", shell_prompt);
-        fflush(stdout);
-    }
-    if (!fgets(line, MAX_LINE, stdin)) {
-        if (interrupted || (ferror(stdin) && errno == EINTR)) {
-            clearerr(stdin);
-            interrupted = 0;
-            line[0] = '\0';
-            putchar('\n');
-            return 1;
-        }
-        if (ferror(stdin)) {
-            perror("s3: input");
-        }
-        return 0;
-    }
-    size_t n = strlen(line);
-    if (n && line[n - 1] == '\n') {
-        line[n - 1] = '\0';
-    } else if (!feof(stdin)) {
-        int c = getchar();
-        if (c != '\n' && c != EOF) {
-            while ((c = getchar()) != '\n' && c != EOF) {
-            }
-            fprintf(stderr, "s3: command line too long\n");
-            line[0] = '\0';
-        }
-    }
-    if (interrupted) {
-        clearerr(stdin);
-        interrupted = 0;
-        line[0] = '\0';
-        putchar('\n');
-    }
-    return 1;
-}
-
-// separate operator tokens from quoted text
-static char input_operator[] = "<";
-static char output_operator[] = ">";
-static char append_operator[] = ">>";
-
-int parse_command(char line[], char *args[], int *argsc)
-{
-    char source[MAX_LINE];
-    *argsc = 0;
-    args[0] = NULL;
-    if (!command_line_fits(line)) {
-        return 0;
-    }
-    strcpy(source, line);
-    char *read = source;
-    char *write = line;
-    *argsc = 0;
-    while (*read) {
-        while (*read == ' ' || *read == '\t' || *read == '\r') {
-            read++;
-        }
-        if (!*read) {
-            break;
-        }
-        if (*argsc == MAX_ARGS - 1) {
-            fprintf(stderr, "s3: too many arguments\n");
-            return 0;
-        }
-        if (*read == '<' || *read == '>') {
-            char op = *read++;
-            if (op == '<') {
-                args[(*argsc)++] = input_operator;
-            } else if (*read == '>') {
-                read++;
-                args[(*argsc)++] = append_operator;
-            } else {
-                args[(*argsc)++] = output_operator;
-            }
-            continue;
-        }
-        args[(*argsc)++] = write;
-        char quote = 0;
-        while (*read) {
-            char c = *read;
-            if (!quote && (c == ' ' || c == '\t' || c == '\r' || c == '<' || c == '>')) {
-                break;
-            }
-            read++;
-            if (!quote && (c == '\'' || c == '"')) {
-                quote = c;
-            } else if (quote && c == quote) {
-                quote = 0;
-            } else if (c == '\\' && quote != '\'') {
-                if (!*read) {
-                    fprintf(stderr, "s3: unfinished escape\n");
-                    return 0;
-                }
-                // keep the slash before ordinary characters in double quotes
-                if (quote == '"' && *read != '"' && *read != '\\' && *read != '$' && *read != '`') {
-                    *write++ = c;
-                }
-                *write++ = *read++;
-            } else {
-                *write++ = c;
-            }
-        }
-        if (quote) {
-            fprintf(stderr, "s3: unmatched quote\n");
-            return 0;
-        }
-        *write++ = '\0';
-    }
-    args[*argsc] = NULL;
-    return 1;
-}
-
-// check for an unquoted redirection
-int command_with_redirection(char line[])
-{
-    char quote = 0;
-    for (const char *p = line; *p; p++) {
-        if (*p == '\\' && quote != '\'' && p[1]) {
-            p++;
-            continue;
-        }
-        if (quote) {
-            if (*p == quote) {
-                quote = 0;
-            }
-        } else if (*p == '\'' || *p == '"') {
-            quote = *p;
-        } else if (*p == '<' || *p == '>') {
+    for (size_t i = 0; builtin_names[i] != NULL; i++)
+    {
+        if (strcmp(name, builtin_names[i]) == 0)
+        {
             return 1;
         }
     }
     return 0;
 }
 
-// find the operator and its type or return -1
-int find_redirection(char *args[], int argsc, enum RedirType *type)
+// change the folder used by the shell
+static int change_directory(char **args, size_t arg_count)
 {
-    for (int i = 0; i < argsc; i++) {
-        if (args[i] == input_operator) {
-            *type = REDIR_IN;
-            return i;
-        }
-        if (args[i] == output_operator) {
-            *type = REDIR_OUT;
-            return i;
-        }
-        if (args[i] == append_operator) {
-            *type = REDIR_APPEND;
-            return i;
-        }
+    if (arg_count > 2)
+    {
+        fprintf(stderr, "cd: too many arguments\n");
+        return 1;
     }
-    *type = REDIR_NONE;
-    return -1;
-}
-
-void child(char *args[], int argsc)
-{
-    (void)argsc;
-    // restore ctrl+c for the program
-    struct sigaction action = {0};
-    action.sa_handler = SIG_DFL;
-    sigemptyset(&action.sa_mask);
-    if (sigaction(SIGINT, &action, NULL) == -1) {
-        perror("sigaction");
-        _exit(1);
+    char current[PATH_MAX];
+    if (getcwd(current, sizeof(current)) == NULL)
+    {
+        perror("cd: getcwd");
+        return 1;
     }
-    if (interrupted) {
-        _exit(130);
+    const char *directory;
+    if (arg_count == 1)
+    {
+        directory = getenv("HOME");
     }
-    execvp(args[ARG_PROGNAME], args);
-    perror(args[ARG_PROGNAME]);
-    exit(1);
-}
-
-void launch_program(char *args[], int argsc)
-{
-    if (args[0] == NULL) {
-        return;
+    else
+    {
+        directory = args[1];
     }
-    if (strcmp(args[0], "exit") == 0) {
-        exit(0);
+    if (arg_count == 1 && directory == NULL)
+    {
+        fprintf(stderr, "cd: HOME is not set\n");
+        return 1;
     }
-
-    if (strcmp(args[0], "cd") == 0) {
-        static char previous_directory[MAX_LINE] = "";
-        char current_directory[MAX_LINE];
-
-        if (argsc > 2) {
-            fprintf(stderr, "cd: too many arguments\n");
-            return;
-        }
-
-        if (getcwd(current_directory, sizeof(current_directory)) == NULL) {
-            perror("cd: getcwd");
-            return;
-        }
-
-        char *directory;
-
-        if (argsc == 1) {
-            directory = getenv("HOME");
-            if (directory == NULL) {
-                fprintf(stderr, "cd: HOME is not set\n");
-                return;
-            }
-        } else if (strcmp(args[1], "-") == 0) {
-            if (previous_directory[0] == '\0') {
-                fprintf(stderr, "cd: no previous directory\n");
-                return;
-            }
-            directory = previous_directory;
-        } else {
-            directory = args[1];
-        }
-
-        if (chdir(directory) == -1) {
-            perror("cd");
-        } else {
-            // remember the previous directory
-            strcpy(previous_directory, current_directory);
-        }
-
-        return;
-    }
-
-    int rc = fork();
-    if (rc < 0) {
-        perror("fork failed");
-        return;
-    } else if (rc == 0) {
-        child(args, argsc);
-    } else {
-        wait_for_child(rc);
-    }
-}
-
-static char *find_separator(char *line, char sep)
-{
-    char quote = 0;
-    int depth = 0;
-
-    for (char *p = line; *p != '\0'; p++) {
-        if (*p == '\\' && quote != '\'' && p[1] != '\0') {
-            p++;
-            continue;
-        }
-
-        if (quote != 0) {
-            if (*p == quote) {
-                quote = 0;
-            }
-            continue;
-        }
-
-        if (*p == '\'' || *p == '"') {
-            quote = *p;
-        } else if (*p == '(') {
-            depth++;
-        } else if (*p == ')') {
-            depth--;
-        } else if (*p == sep && depth == 0) {
-            return p;
-        }
-    }
-
-    return NULL;
-}
-
-int split_pipeline(char *line, char *commands[], int capacity, char sep)
-{
-    int count = 0;
-    char *remaining = line;
-
-    while (1) {
-        if (count == capacity) {
-            fprintf(stderr, "s3: too many pipeline commands\n");
-            return -1;
-        }
-
-        commands[count] = remaining;
-        count++;
-
-        char *separator = find_separator(remaining, sep);
-
-        if (separator == NULL) {
-            break;
-        }
-
-        *separator = '\0';
-        remaining = separator + 1;
-    }
-
-    return count;
-}
-
-int command_with_pipe(char *line)
-{
-    return find_separator(line, '|') != NULL;
-}
-
-// find the matching parenthesis
-// return 1 for a group, 0 for a normal command, -1 for an error
-static int command_is_subshell(char *line, int *start, int *end)
-{
-    int i = 0;
-    while (isspace((unsigned char)line[i])) {
-        i++;
-    }
-    if (line[i] != '(') {
-        return 0;
-    }
-
-    *start = i;
-    int depth = 0;
-    char quote = 0;
-    for (; line[i] != '\0'; i++) {
-        char c = line[i];
-        if (c == '\\' && quote != '\'' && line[i + 1] != '\0') {
-            i++;
-            continue;
-        }
-        if (quote != 0) {
-            if (c == quote) {
-                quote = 0;
-            }
-            continue;
-        }
-        if (c == '\'' || c == '"') {
-            quote = c;
-        } else if (c == '(') {
-            depth++;
-        } else if (c == ')' && --depth == 0) {
-            *end = i;
+    int print_directory = arg_count == 2 && strcmp(args[1], "-") == 0;
+    if (print_directory)
+    {
+        if (previous_directory == NULL)
+        {
+            fprintf(stderr, "cd: no previous directory\n");
             return 1;
         }
+        directory = previous_directory;
     }
-
-    fprintf(stderr, "s3: unterminated subshell\n");
-    return -1;
+    char *saved_directory = strdup(current);
+    if (saved_directory == NULL)
+    {
+        perror("cd");
+        return 1;
+    }
+    if (chdir(directory) == -1)
+    {
+        perror("cd");
+        free(saved_directory);
+        return 1;
+    }
+    if (print_directory)
+    {
+        char changed[PATH_MAX];
+        if (getcwd(changed, sizeof(changed)) != NULL)
+        {
+            puts(changed);
+        }
+    }
+    // only update the previous folder after changing directory succeeds
+    free(previous_directory);
+    previous_directory = saved_directory;
+    return 0;
 }
 
-struct PipelineCommand {
-    char text[2 * MAX_LINE];
-    char *args[MAX_ARGS];
-    int argsc;
-    pid_t pid;
-    enum RedirType redir_type;
-    char *filename;
-    char *subshell;
-};
-
-int prepare_pipeline(char *commands[], struct PipelineCommand parsed[], int count)
+// choose the exit code and tell main to stop
+static int exit_builtin(char **args, size_t arg_count)
 {
-    for (int i = 0; i < count; i++) {
-        if (!command_line_fits(commands[i])) {
-            return 0;
+    int result = shell_state.last_status;
+    if (arg_count > 1)
+    {
+        char *end;
+        errno = 0;
+        long long value = strtoll(args[1], &end, 10);
+        if (errno || end == args[1] || *end)
+        {
+            fprintf(stderr, "exit: numeric argument required\n");
+            shell_state.exit_requested = 1;
+            shell_state.exit_status = 2;
+            return 2;
         }
-        strcpy(parsed[i].text, commands[i]);
-
-        parsed[i].subshell = NULL;
-        int start, end;
-        int grouped = command_is_subshell(parsed[i].text, &start, &end);
-        if (grouped < 0) {
-            return 0;
+        if (arg_count > 2)
+        {
+            fprintf(stderr, "exit: too many arguments\n");
+            return 1;
         }
-        if (grouped) {
-            parsed[i].text[end] = '\0';
-            parsed[i].subshell = &parsed[i].text[start + 1];
-            parsed[i].redir_type = REDIR_NONE;
-            parsed[i].filename = NULL;
-
-            char *inner = parsed[i].subshell;
-            while (isspace((unsigned char)*inner)) {
-                inner++;
-            }
-            if (*inner == '\0') {
-                fprintf(stderr, "s3: empty subshell\n");
-                return 0;
-            }
-
-            // parse redirection after the closing parenthesis
-            if (!parse_command(&parsed[i].text[end + 1], parsed[i].args, &parsed[i].argsc)) {
-                return 0;
-            }
-            if (parsed[i].argsc != 0) {
-                enum RedirType extra_type;
-                if (parsed[i].argsc != 2 ||
-                    find_redirection(parsed[i].args, parsed[i].argsc, &parsed[i].redir_type) != 0 ||
-                    find_redirection(parsed[i].args + 1, 1, &extra_type) != -1) {
-                    fprintf(stderr, "s3: expected one redirection after subshell\n");
-                    return 0;
-                }
-                parsed[i].filename = parsed[i].args[1];
-            }
-            continue;
-        }
-
-        if (!parse_command(parsed[i].text, parsed[i].args, &parsed[i].argsc)) {
-            return 0;
-        }
-
-        parsed[i].redir_type = REDIR_NONE;
-        parsed[i].filename = NULL;
-
-        int redir_index = find_redirection(parsed[i].args, parsed[i].argsc, &parsed[i].redir_type);
-
-        if (redir_index != -1) {
-            if (redir_index == 0 || redir_index + 1 >= parsed[i].argsc) {
-                fprintf(stderr, "s3: invalid redirection\n");
-                return 0;
-            }
-
-            enum RedirType extra_type;
-
-            if (find_redirection(parsed[i].args + redir_index + 1,
-                                 parsed[i].argsc - redir_index - 1, &extra_type) != -1) {
-                fprintf(stderr, "s3: only one redirection per command is supported\n");
-                return 0;
-            }
-
-            parsed[i].filename = parsed[i].args[redir_index + 1];
-            for (int j = redir_index; j < parsed[i].argsc - 2; j++) {
-                parsed[i].args[j] = parsed[i].args[j + 2];
-            }
-
-            parsed[i].argsc -= 2;
-            parsed[i].args[parsed[i].argsc] = NULL;
-        }
-
-        if (parsed[i].argsc == 0) {
-            fprintf(stderr, "s3: missing command beside pipe\n");
-            return 0;
-        }
+        result = (unsigned char)value;
     }
+    shell_state.exit_requested = 1;
+    shell_state.exit_status = result;
+    return result;
+}
 
+// run the matching builtin instead of starting another program
+static int execute_builtin(char **args, size_t arg_count)
+{
+    if (strcmp(args[0], "cd") == 0)
+    {
+        return change_directory(args, arg_count);
+    }
+    if (strcmp(args[0], "exit") == 0)
+    {
+        return exit_builtin(args, arg_count);
+    }
+    if (strcmp(args[0], "history") == 0)
+    {
+        if (arg_count != 1)
+        {
+            fprintf(stderr, "history: no arguments expected\n");
+            return 2;
+        }
+        return input_show_history();
+    }
+    if (arg_count > 2 || (strcmp(args[0], "jobs") == 0 && arg_count != 1))
+    {
+        fprintf(stderr, "%s: too many arguments\n", args[0]);
+        return 2;
+    }
+    const char *job_argument = NULL;
+    if (arg_count == 2)
+    {
+        job_argument = args[1];
+    }
+    if (strcmp(args[0], "jobs") == 0)
+    {
+        return jobs_list();
+    }
+    if (strcmp(args[0], "fg") == 0)
+    {
+        return jobs_foreground(job_argument);
+    }
+    if (strcmp(args[0], "bg") == 0)
+    {
+        return jobs_background(job_argument);
+    }
+    return jobs_wait_builtin(job_argument);
+}
+
+// make room for one more argument and copy its text
+static int add_argument(char ***items, size_t *count, const char *text)
+{
+    if (*count >= 8192)
+    {
+        fprintf(stderr, "s3: too many expanded arguments\n");
+        return 0;
+    }
+    char *copy = strdup(text);
+    if (copy == NULL)
+    {
+        return 0;
+    }
+    char **new_items = realloc(*items, (*count + 2) * sizeof(*new_items));
+    if (new_items == NULL)
+    {
+        free(copy);
+        return 0;
+    }
+    *items = new_items;
+    new_items[*count] = copy;
+    (*count)++;
+    new_items[*count] = NULL;
     return 1;
 }
 
-// apply file redirection after connecting the pipes
-static void redirect_stream(enum RedirType type, char *filename)
+// release each argument and then the array holding them
+static void free_arguments(char **items, size_t count)
 {
-    if (type == REDIR_NONE) {
-        return;
+    for (size_t i = 0; i < count; i++)
+    {
+        free(items[i]);
     }
-    int fd;
-    if (type == REDIR_IN) {
-        fd = open(filename, O_RDONLY); // <
-    } else if (type == REDIR_OUT) {
-        fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC, 0644); // overwrite
-    } else {
-        fd = open(filename, O_WRONLY | O_CREAT | O_APPEND, 0644); // >> append
-    }
-
-    if (fd < 0) {
-        perror(filename);
-        _exit(1);
-    }
-
-    int slot = (type == REDIR_IN) ? STDIN_FILENO : STDOUT_FILENO;
-    if (dup2(fd, slot) < 0) {
-        perror("dup2");
-        close(fd);
-        _exit(1);
-    }
-    close(fd); // close the original file descriptor
+    free(items);
 }
 
-void launch_pipeline(char *line)
+// replace unquoted wildcards with matching filenames
+static int expand_word(const struct word *word, char ***items, size_t *count)
 {
-    if (!command_line_fits(line)) {
+    if (!word->has_glob)
+    {
+        return add_argument(items, count, word->text);
+    }
+    // glob finds the filenames matching the wildcard pattern
+    glob_t matches = {0};
+    int result = glob(word->pattern, 0, NULL, &matches);
+    if (result == GLOB_NOMATCH)
+    {
+        globfree(&matches);
+        return add_argument(items, count, word->text);
+    }
+    if (result != 0)
+    {
+        fprintf(stderr, "s3: wildcard expansion failed\n");
+        globfree(&matches);
+        return 0;
+    }
+    int success = 1;
+    for (size_t i = 0; i < matches.gl_pathc && success; i++)
+    {
+        success = add_argument(items, count, matches.gl_pathv[i]);
+    }
+    globfree(&matches);
+    return success;
+}
+
+// release the expanded arguments and filenames for this pipeline
+static void free_expanded(struct expanded_command *commands, const struct pipeline *pipeline)
+{
+    if (commands == NULL)
+    {
         return;
     }
-    char *commands[MAX_LINE];
-
-    int count = split_pipeline(line, commands, MAX_LINE, '|');
-
-    if (count == -1) {
-        return;
-    }
-
-    struct PipelineCommand *parsed = calloc(count, sizeof(struct PipelineCommand));
-
-    if (parsed == NULL) {
-        perror("pipeline allocation");
-        return;
-    }
-
-    if (!prepare_pipeline(commands, parsed, count)) {
-        free(parsed);
-        return;
-    }
-
-    int previous_read = -1;
-    int launched = 0;
-
-    for (int i = 0; i < count; i++) {
-        if (interrupted) {
-            break;
+    for (size_t i = 0; i < pipeline->command_count; i++)
+    {
+        free_arguments(commands[i].args, commands[i].arg_count);
+        if (commands[i].filenames != NULL)
+        {
+            for (size_t j = 0; j < pipeline->commands[i].redirection_count; j++)
+            {
+                free(commands[i].filenames[j]);
+            }
+            free(commands[i].filenames);
         }
-        int next_pipe[2] = {-1, -1};
+    }
+    free(commands);
+}
 
-        if (i < count - 1) {
-            if (pipe(next_pipe) == -1) {
-                perror("pipe");
-                break;
+// prepare the arguments and filenames before starting any programs
+static struct expanded_command *expand_pipeline(const struct pipeline *pipeline)
+{
+    struct expanded_command *expanded = calloc(pipeline->command_count, sizeof(*expanded));
+    if (expanded == NULL)
+    {
+        return NULL;
+    }
+    for (size_t i = 0; i < pipeline->command_count; i++)
+    {
+        const struct command *command = &pipeline->commands[i];
+        for (size_t j = 0; j < command->word_count; j++)
+        {
+            if (!expand_word(&command->words[j], &expanded[i].args, &expanded[i].arg_count))
+            {
+                free_expanded(expanded, pipeline);
+                return NULL;
             }
         }
-
-        pid_t pid = fork();
-
-        if (pid < 0) {
-            perror("fork");
-
-            if (next_pipe[0] != -1) {
-                close(next_pipe[0]);
-            }
-            if (next_pipe[1] != -1) {
-                close(next_pipe[1]);
-            }
-
-            break;
+        if (!command->redirection_count)
+        {
+            continue;
         }
+        expanded[i].filenames = calloc(command->redirection_count, sizeof(char *));
+        if (expanded[i].filenames == NULL)
+        {
+            free_expanded(expanded, pipeline);
+            return NULL;
+        }
+        for (size_t j = 0; j < command->redirection_count; j++)
+        {
+            char **names = NULL;
+            size_t count = 0;
+            if (!expand_word(&command->redirections[j].filename, &names, &count) || count != 1)
+            {
+                fprintf(stderr, "s3: ambiguous redirection\n");
+                free_arguments(names, count);
+                free_expanded(expanded, pipeline);
+                return NULL;
+            }
+            expanded[i].filenames[j] = names[0];
+            free(names);
+        }
+    }
+    return expanded;
+}
 
-        if (pid == 0) {
-            // read from the previous command
-            if (previous_read != -1) {
-                if (dup2(previous_read, STDIN_FILENO) == -1) {
-                    perror("dup2");
-                    _exit(1);
-                }
-            }
+// open each file and redirect input or output in the order written
+static int apply_redirections(const struct command *command,
+                              const struct expanded_command *expanded)
+{
+    for (size_t i = 0; i < command->redirection_count; i++)
+    {
+        enum redirection_type type = command->redirections[i].type;
+        int flags;
+        int target;
 
-            // write to the next command
-            if (next_pipe[1] != -1) {
-                if (dup2(next_pipe[1], STDOUT_FILENO) == -1) {
-                    perror("dup2");
-                    _exit(1);
-                }
+        // choose which stream to replace and how to open the file
+        if (type == REDIR_IN)
+        {
+            flags = O_RDONLY;
+            target = STDIN_FILENO;
+        }
+        else
+        {
+            flags = O_WRONLY | O_CREAT;
+            target = STDOUT_FILENO;
+            if (type == REDIR_APPEND)
+            {
+                flags |= O_APPEND;
             }
+            else
+            {
+                flags |= O_TRUNC;
+            }
+        }
+        int fd = open(expanded->filenames[i], flags, 0644);
+        if (fd == -1)
+        {
+            perror(expanded->filenames[i]);
+            return 0;
+        }
+        if (fd != target)
+        {
+            // replace the stream with this file then close the extra handle
+            if (dup2(fd, target) == -1)
+            {
+                perror("s3: dup2");
+                close(fd);
+                return 0;
+            }
+            close(fd);
+        }
+    }
+    return 1;
+}
 
-            if (previous_read != -1) {
-                close(previous_read);
+// run a builtin in the main shell and restore its input and output afterwards
+static int parent_builtin(const struct command *command, const struct expanded_command *expanded)
+{
+    int saved[2] = {-1, -1};
+    fflush(NULL);
+    if (command->redirection_count)
+    {
+        // keep copies so the prompt can use the terminal again afterwards
+        saved[0] = dup(STDIN_FILENO);
+        saved[1] = dup(STDOUT_FILENO);
+        if (saved[0] == -1 || saved[1] == -1)
+        {
+            perror("s3: save standard streams");
+            if (saved[0] != -1)
+            {
+                close(saved[0]);
             }
-            if (next_pipe[0] != -1) {
-                close(next_pipe[0]);
+            if (saved[1] != -1)
+            {
+                close(saved[1]);
             }
-            if (next_pipe[1] != -1) {
-                close(next_pipe[1]);
-            }
+            return 1;
+        }
+    }
+    int result = 1;
+    if (apply_redirections(command, expanded))
+    {
+        result = execute_builtin(expanded->args, expanded->arg_count);
+    }
+    fflush(NULL);
+    // put back standard input and standard output after the builtin
+    for (int i = 0; i < 2; i++)
+    {
+        if (saved[i] == -1)
+        {
+            continue;
+        }
+        if (dup2(saved[i], i) == -1)
+        {
+            perror("s3: restore standard streams");
+            result = 1;
+        }
+        close(saved[i]);
+    }
+    clearerr(stdin);
+    clearerr(stdout);
+    return result;
+}
 
-            // run the group inside this child
-            if (parsed[i].subshell != NULL) {
-                redirect_stream(parsed[i].redir_type, parsed[i].filename);
-                run_batch(parsed[i].subshell);
-                _exit(0);
-            }
+static int execute_script(const struct script *script);
 
-            if (parsed[i].redir_type == REDIR_NONE) {
-                child(parsed[i].args, parsed[i].argsc);
-            } else {
-                child_with_redirection(parsed[i].args, parsed[i].argsc, parsed[i].redir_type,
-                                       parsed[i].filename);
-            }
+// set up one child process before running its command
+static void execute_child(const struct command *command, const struct expanded_command *expanded,
+                          int start_pipe[2], int previous_pipe_read, int next_pipe[2], pid_t pgid,
+                          int new_process_group, int background, int first_command)
+{
+    if (new_process_group && setpgid(0, pgid) == -1)
+    {
+        _exit(1);
+    }
+    jobs_restore_child_signals();
+    close(start_pipe[1]);
+
+    // read from the previous pipe if this is not the first command
+    if (previous_pipe_read != -1)
+    {
+        if (dup2(previous_pipe_read, STDIN_FILENO) == -1)
+        {
             _exit(1);
         }
-
-        // save the child pid in the parent
-        parsed[i].pid = pid;
-        launched++;
-
-        if (previous_read != -1) {
-            close(previous_read);
+        close(previous_pipe_read);
+    }
+    else if (first_command && background && !shell_state.interactive)
+    {
+        int fd = open("/dev/null", O_RDONLY);
+        if (fd == -1 || dup2(fd, STDIN_FILENO) == -1)
+        {
+            _exit(1);
         }
-
-        if (next_pipe[1] != -1) {
-            close(next_pipe[1]);
-        }
-
-        previous_read = next_pipe[0];
-    }
-
-    if (previous_read != -1) {
-        close(previous_read);
-    }
-
-    for (int i = 0; i < launched; i++) {
-        wait_for_child(parsed[i].pid);
-    }
-    free(parsed);
-}
-
-void child_with_redirection(char *args[], int argsc, enum RedirType type, char *filename)
-{
-    redirect_stream(type, filename);
-    child(args, argsc);
-}
-
-void launch_program_with_redirection(char *args[], int argsc)
-{
-    enum RedirType type;
-    int i = find_redirection(args, argsc, &type);
-
-    if (i < 0) {
-        launch_program(args, argsc);
-        return;
-    }
-    // allow one redirection per command
-    if (i == 0 || i + 1 >= argsc || args[i + 1] == input_operator ||
-        args[i + 1] == output_operator || args[i + 1] == append_operator) {
-        fprintf(stderr, "s3: syntax error near redirection\n");
-        return;
-    }
-    for (int j = i + 2; j < argsc; j++) {
-        if (args[j] == input_operator || args[j] == output_operator || args[j] == append_operator) {
-            fprintf(stderr, "s3: only one redirection is supported\n");
-            return;
+        if (fd != STDIN_FILENO)
+        {
+            close(fd);
         }
     }
-    char *filename = args[i + 1];
-    // keep arguments after the filename
-    for (int j = i; j + 2 <= argsc; j++) {
-        args[j] = args[j + 2];
+    // send output into the next pipe if there is another command
+    if (next_pipe[1] != -1)
+    {
+        if (dup2(next_pipe[1], STDOUT_FILENO) == -1)
+        {
+            _exit(1);
+        }
+        close(next_pipe[1]);
     }
-    argsc -= 2;
+    if (next_pipe[0] != -1)
+    {
+        close(next_pipe[0]);
+    }
 
-    int rc = fork();
-    if (rc < 0) {
-        perror("fork failed");
-        return;
+    // wait until the parent has set up the job and given it the terminal
+    // closing the write end lets every child leave this read
+    char ignored;
+    while (read(start_pipe[0], &ignored, 1) == -1 && errno == EINTR)
+    {
     }
-    if (rc == 0) {
-        child_with_redirection(args, argsc, type, filename);
-    } else {
-        wait_for_child(rc);
+    close(start_pipe[0]);
+    if (shell_state.terminal_fd != -1)
+    {
+        close(shell_state.terminal_fd);
+        shell_state.terminal_fd = -1;
     }
+    shell_state.interactive = 0;
+    shell_state.subshell = 1;
+    shell_state.interrupted = 0;
+    shell_state.exit_requested = 0;
+
+    // a file redirect can replace the pipe input or output set up above
+    if (!apply_redirections(command, expanded))
+    {
+        _exit(1);
+    }
+    if (command->group != NULL)
+    {
+        // run the commands inside the brackets in this child
+        jobs_detach_after_fork();
+        int result = execute_script(command->group);
+        jobs_shutdown();
+        fflush(NULL);
+        if (shell_state.exit_requested)
+        {
+            result = shell_state.exit_status;
+        }
+        _exit(result);
+    }
+    if (expanded->arg_count && is_builtin(expanded->args[0]))
+    {
+        int result = execute_builtin(expanded->args, expanded->arg_count);
+        fflush(NULL);
+        _exit(result);
+    }
+    // replace this child with the requested program
+    // reaching the next line means starting the program failed
+    execvp(expanded->args[0], expanded->args);
+    int error = errno;
+    perror(expanded->args[0]);
+    if (error == ENOENT)
+    {
+        _exit(127);
+    }
+    _exit(126);
 }
 
-static void run_command(char *line)
+// start every command in the pipeline before waiting for them
+static int execute_pipeline(const struct pipeline *pipeline)
 {
-    char *args[MAX_ARGS];
-    int argsc;
-
-    if (command_with_pipe(line)) {
-        launch_pipeline(line);
-        return;
+    struct expanded_command *expanded = expand_pipeline(pipeline);
+    if (expanded == NULL)
+    {
+        return 1;
+    }
+    if (!pipeline->background && pipeline->command_count == 1 &&
+        pipeline->commands[0].group == NULL && expanded[0].arg_count &&
+        is_builtin(expanded[0].args[0]))
+    {
+        // cd must run here so it changes the folder of the main shell
+        int result = parent_builtin(&pipeline->commands[0], &expanded[0]);
+        free_expanded(expanded, pipeline);
+        return result;
     }
 
-    int start, end;
-    int grouped = command_is_subshell(line, &start, &end);
-    if (grouped < 0) {
-        return;
+    pid_t *pids = calloc(pipeline->command_count, sizeof(*pids));
+    int start_pipe[2];
+    if (pids == NULL || pipe(start_pipe) == -1)
+    {
+        perror("s3: pipeline setup");
+        free(pids);
+        free_expanded(expanded, pipeline);
+        return 1;
     }
-    if (grouped) {
-        // run a standalone group as one pipeline stage
-        launch_pipeline(line);
-        return;
+    int new_process_group = shell_state.interactive || pipeline->background;
+    pid_t pgid = getpgrp();
+    if (new_process_group)
+    {
+        pgid = 0;
     }
-
-    int redirected = command_with_redirection(line);
-    if (!parse_command(line, args, &argsc) || argsc == 0) {
-        return;
-    }
-    if (redirected) {
-        launch_program_with_redirection(args, argsc);
-    } else {
-        launch_program(args, argsc);
-    }
-}
-
-void run_batch(char *line)
-{
-    if (!command_line_fits(line)) {
-        return;
-    }
-    char *pieces[MAX_ARGS];
-    int count = split_pipeline(line, pieces, MAX_ARGS, ';');
-    if (count == -1) {
-        return;
-    }
-    for (int i = 0; i < count; i++) {
-        if (interrupted) {
+    int previous_pipe_read = -1;
+    size_t launched = 0;
+    int failed = 0;
+    fflush(NULL);
+    for (size_t i = 0; i < pipeline->command_count; i++)
+    {
+        int next_pipe[2] = {-1, -1};
+        if (i + 1 < pipeline->command_count && pipe(next_pipe) == -1)
+        {
+            perror("s3: pipe");
+            failed = 1;
             break;
         }
-        run_command(pieces[i]);
+        // fork returns zero in the child and its process id in the parent
+        pid_t pid = fork();
+        if (pid == -1)
+        {
+            perror("s3: fork");
+            if (next_pipe[0] != -1)
+            {
+                close(next_pipe[0]);
+            }
+            if (next_pipe[1] != -1)
+            {
+                close(next_pipe[1]);
+            }
+            failed = 1;
+            break;
+        }
+        if (pid == 0)
+        {
+            execute_child(&pipeline->commands[i], &expanded[i], start_pipe, previous_pipe_read,
+                          next_pipe, pgid, new_process_group, pipeline->background, i == 0);
+        }
+        if (new_process_group)
+        {
+            // keep all commands in this pipeline in the same process group
+            if (!pgid)
+            {
+                pgid = pid;
+            }
+            if (setpgid(pid, pgid) == -1 && errno != EACCES && errno != ESRCH)
+            {
+                perror("s3: setpgid");
+                failed = 1;
+            }
+        }
+        pids[launched] = pid;
+        launched++;
+        if (previous_pipe_read != -1)
+        {
+            close(previous_pipe_read);
+        }
+        if (next_pipe[1] != -1)
+        {
+            close(next_pipe[1]);
+        }
+        previous_pipe_read = next_pipe[0];
+        if (failed)
+        {
+            break;
+        }
     }
+    if (previous_pipe_read != -1)
+    {
+        close(previous_pipe_read);
+    }
+    close(start_pipe[0]);
+    struct job *job = NULL;
+    if (!failed)
+    {
+        job = jobs_add(pgid, pids, launched, pipeline->text, pipeline->background);
+    }
+    if (job == NULL)
+    {
+        if (!failed)
+        {
+            perror("s3: job allocation");
+        }
+        for (size_t i = 0; i < launched; i++)
+        {
+            kill(pids[i], SIGTERM);
+        }
+        close(start_pipe[1]);
+        for (size_t i = 0; i < launched; i++)
+        {
+            while (waitpid(pids[i], NULL, 0) == -1 && errno == EINTR)
+            {
+            }
+        }
+        free(pids);
+        free_expanded(expanded, pipeline);
+        return 1;
+    }
+    if (!pipeline->background && shell_state.interactive)
+    {
+        jobs_give_terminal(pgid);
+    }
+    // the job is ready so let the children start running
+    close(start_pipe[1]);
+    free(pids);
+    free_expanded(expanded, pipeline);
+
+    if (pipeline->background)
+    {
+        // return to the prompt without waiting for this job
+        if (shell_state.interactive)
+        {
+            printf("[%d] %ld\n", job->id, (long)job->pgid);
+        }
+        return 0;
+    }
+    int result = jobs_wait(job, 1, 0);
+    if (jobs_completed(job))
+    {
+        jobs_remove(job);
+    }
+    return result;
+}
+
+// run each pipeline in order until we exit or press ctrl c
+static int execute_script(const struct script *script)
+{
+    int result = shell_state.last_status;
+    for (size_t i = 0; i < script->count; i++)
+    {
+        if (shell_state.exit_requested || shell_state.interrupted)
+        {
+            break;
+        }
+        jobs_reap();
+        result = execute_pipeline(&script->pipelines[i]);
+        shell_state.last_status = result;
+    }
+    return result;
+}
+
+// parse the line then run the commands it contains
+int run_batch(const char *line)
+{
+    if (!command_line_fits(line))
+    {
+        return 1;
+    }
+    struct script *script = parse_script(line);
+    if (script == NULL)
+    {
+        shell_state.last_status = 2;
+        return 2;
+    }
+    int result = execute_script(script);
+    free_script(script);
+    return result;
 }
