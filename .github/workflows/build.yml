@@ -1,13 +1,24 @@
 name: build
 
-on: push
+on: [push, pull_request]
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y libreadline-dev
-      - run: cmake -S . -B build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Install Readline on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libreadline-dev
+      - name: Install Readline on macOS
+        if: runner.os == 'macOS'
+        run: brew list readline || brew install readline
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
       - run: cmake --build build
-      - run: ./tests/run_tests.sh
+      - run: ctest --test-dir build --output-on-failure
