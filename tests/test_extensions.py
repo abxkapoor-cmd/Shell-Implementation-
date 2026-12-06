@@ -108,6 +108,8 @@ for command in [
     "false ; (exit)",
     "printf '<%s>\\n' '['*",
     "printf '<%s>\\n' a'?'*",
+    "echo hi && echo there",
+    "echo hi || echo there",
 ]:
     # use a real home directory for the no argument cd test
     if command == "cd > cd-log ; pwd":
@@ -132,8 +134,6 @@ for command, status in [
     ("cat < missing-file", 1),
     ("echo hi > missing-directory/out", 1),
     ("echo hi |", 2),
-    ("echo hi && echo there", 2),
-    ("echo hi || echo there", 2),
     ("echo hi & & echo there", 2),
     ("(echo hi", 2),
     ("echo hi)", 2),

@@ -22,7 +22,7 @@ target_compile_options(s3 PRIVATE -Wall -Wextra -Wpedantic)
 enable_testing()
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
-    foreach(suite test_shell test_interrupts test_extensions test_job_control)
+    foreach(suite test_shell test_interrupts test_extensions test_job_control test_control_and_redirection)
         add_test(NAME ${suite}
             COMMAND "${CMAKE_COMMAND}" -E env "S3=$<TARGET_FILE:s3>" "INPUTRC=/dev/null"
                     "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/${suite}.py")

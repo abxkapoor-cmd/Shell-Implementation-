@@ -2,16 +2,23 @@
 #include "s3.h"
 #include "parser.h"
 #include <ctype.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 enum token_type
 {
     TOK_WORD,
+    TOK_IO_NUMBER,
     TOK_IN,
     TOK_OUT,
     TOK_APPEND,
+    TOK_DUP_IN,
+    TOK_DUP_OUT,
     TOK_PIPE,
+    TOK_AND,
+    TOK_OR,
     TOK_SEMI,
     TOK_BACKGROUND,
     TOK_OPEN,
@@ -115,15 +122,15 @@ static int tokenize(struct parser *parser)
         {
             char c = line[i];
             i++;
-            if ((c == '|' && line[i] == '|') || (c == '&' && line[i] == '&'))
-            {
-                syntax_error(parser, "conditional operators are not supported");
-                return 0;
-            }
             switch (c)
             {
             case '<':
                 token.type = TOK_IN;
+                if (line[i] == '&')
+                {
+                    token.type = TOK_DUP_IN;
+                    i++;
+                }
                 break;
             case '>':
                 token.type = TOK_OUT;
@@ -132,15 +139,30 @@ static int tokenize(struct parser *parser)
                     token.type = TOK_APPEND;
                     i++;
                 }
+                else if (line[i] == '&')
+                {
+                    token.type = TOK_DUP_OUT;
+                    i++;
+                }
                 break;
             case '|':
                 token.type = TOK_PIPE;
+                if (line[i] == '|')
+                {
+                    token.type = TOK_OR;
+                    i++;
+                }
                 break;
             case ';':
                 token.type = TOK_SEMI;
                 break;
             case '&':
                 token.type = TOK_BACKGROUND;
+                if (line[i] == '&')
+                {
+                    token.type = TOK_AND;
+                    i++;
+                }
                 break;
             case '(':
                 token.type = TOK_OPEN;
@@ -208,6 +230,25 @@ static int tokenize(struct parser *parser)
                 syntax_error(parser, "unmatched quote");
                 return 0;
             }
+
+            // only unquoted digits directly before a redirect name a stream
+            // a space or quote makes the number an ordinary argument
+            if (line[i] == '<' || line[i] == '>')
+            {
+                int only_digits = 1;
+                for (size_t j = token.start; j < i; j++)
+                {
+                    if (!isdigit((unsigned char)line[j]))
+                    {
+                        only_digits = 0;
+                        break;
+                    }
+                }
+                if (only_digits)
+                {
+                    token.type = TOK_IO_NUMBER;
+                }
+            }
             text[length] = '\0';
             pattern[pattern_length] = '\0';
             token.word.text = strdup(text);
@@ -264,6 +305,17 @@ static void free_pipeline(struct pipeline *pipeline)
     free(pipeline->text);
 }
 
+// release every pipeline in a conditional chain
+static void free_chain(struct command_chain *chain)
+{
+    for (size_t i = 0; i < chain->count; i++)
+    {
+        free_pipeline(&chain->pipelines[i]);
+    }
+    free(chain->pipelines);
+    free(chain->text);
+}
+
 // release the whole parsed command line including nested groups
 void free_script(struct script *script)
 {
@@ -273,9 +325,9 @@ void free_script(struct script *script)
     }
     for (size_t i = 0; i < script->count; i++)
     {
-        free_pipeline(&script->pipelines[i]);
+        free_chain(&script->chains[i]);
     }
-    free(script->pipelines);
+    free(script->chains);
     free(script);
 }
 
@@ -296,6 +348,96 @@ static struct word take_word(struct parser *parser)
 }
 
 static struct script *parse_sequence(struct parser *parser, int in_group);
+
+// accept the standard input output and error descriptor numbers
+static int read_descriptor(struct parser *parser, const char *text, int *descriptor)
+{
+    char *end;
+    errno = 0;
+    long number = strtol(text, &end, 10);
+    if (!isdigit((unsigned char)text[0]) || errno != 0 || *end != '\0' || number < STDIN_FILENO ||
+        number > STDERR_FILENO)
+    {
+        syntax_error(parser, "only standard descriptors 0 1 and 2 are supported");
+        return 0;
+    }
+    *descriptor = (int)number;
+    return 1;
+}
+
+// read the stream number the redirect operator and its filename or source stream
+static int parse_redirection(struct parser *parser, struct command *command)
+{
+    struct redirection redirection = {0};
+    int has_target = 0;
+    if (peek(parser) == TOK_IO_NUMBER)
+    {
+        const char *text = parser->tokens[parser->position].word.text;
+        if (!read_descriptor(parser, text, &redirection.target_fd))
+        {
+            return 0;
+        }
+        has_target = 1;
+        parser->position++;
+    }
+
+    enum token_type type = peek(parser);
+    if (!has_target)
+    {
+        redirection.target_fd = STDOUT_FILENO;
+        if (type == TOK_IN || type == TOK_DUP_IN)
+        {
+            redirection.target_fd = STDIN_FILENO;
+        }
+    }
+    parser->position++;
+
+    if (type == TOK_DUP_IN || type == TOK_DUP_OUT)
+    {
+        if (peek(parser) != TOK_WORD && peek(parser) != TOK_IO_NUMBER)
+        {
+            syntax_error(parser, "expected a descriptor after duplication");
+            return 0;
+        }
+        const char *text = parser->tokens[parser->position].word.text;
+        if (!read_descriptor(parser, text, &redirection.source_fd))
+        {
+            return 0;
+        }
+        redirection.type = REDIR_DUP;
+        parser->position++;
+    }
+    else
+    {
+        if (peek(parser) != TOK_WORD)
+        {
+            syntax_error(parser, "expected a filename after redirection");
+            return 0;
+        }
+        if (type == TOK_IN)
+        {
+            redirection.type = REDIR_IN;
+        }
+        else if (type == TOK_OUT)
+        {
+            redirection.type = REDIR_OUT;
+        }
+        else
+        {
+            redirection.type = REDIR_APPEND;
+        }
+        redirection.filename = take_word(parser);
+    }
+
+    if (!append_item((void **)&command->redirections, &command->redirection_count,
+                     sizeof(redirection), &redirection))
+    {
+        free_word(&redirection.filename);
+        parser->failed = 1;
+        return 0;
+    }
+    return 1;
+}
 
 // read one command or a group in brackets with its redirects
 static int parse_command(struct parser *parser, struct command *command)
@@ -346,33 +488,11 @@ static int parse_command(struct parser *parser, struct command *command)
             }
             saw_item = 1;
         }
-        else if (type == TOK_IN || type == TOK_OUT || type == TOK_APPEND)
+        else if (type == TOK_IO_NUMBER || type == TOK_IN || type == TOK_OUT || type == TOK_APPEND ||
+                 type == TOK_DUP_IN || type == TOK_DUP_OUT)
         {
-            parser->position++;
-            if (peek(parser) != TOK_WORD)
+            if (!parse_redirection(parser, command))
             {
-                syntax_error(parser, "expected a filename after redirection");
-                return 0;
-            }
-            struct redirection redirection = {0};
-            if (type == TOK_IN)
-            {
-                redirection.type = REDIR_IN;
-            }
-            else if (type == TOK_OUT)
-            {
-                redirection.type = REDIR_OUT;
-            }
-            else
-            {
-                redirection.type = REDIR_APPEND;
-            }
-            redirection.filename = take_word(parser);
-            if (!append_item((void **)&command->redirections, &command->redirection_count,
-                             sizeof(redirection), &redirection))
-            {
-                free_word(&redirection.filename);
-                parser->failed = 1;
                 return 0;
             }
             saw_item = 1;
@@ -388,6 +508,23 @@ static int parse_command(struct parser *parser, struct command *command)
         return 0;
     }
     return !parser->failed;
+}
+
+// copy the part of the line used when showing this job
+static char *copy_job_text(struct parser *parser, size_t start)
+{
+    size_t end = parser->tokens[parser->position].start;
+    while (end > start && isspace((unsigned char)parser->line[end - 1]))
+    {
+        end--;
+    }
+    char *text = strndup(parser->line + start, end - start);
+    if (text == NULL)
+    {
+        perror("s3: allocation");
+        parser->failed = 1;
+    }
+    return text;
 }
 
 // read the commands joined by pipes
@@ -415,22 +552,51 @@ static int parse_pipeline(struct parser *parser, struct pipeline *pipeline)
         }
         parser->position++;
     }
-    size_t end = parser->tokens[parser->position].start;
-    while (end > start && isspace((unsigned char)parser->line[end - 1]))
-    {
-        end--;
-    }
-    pipeline->text = strndup(parser->line + start, end - start);
-    if (!pipeline->text)
-    {
-        perror("s3: allocation");
-        parser->failed = 1;
-        return 0;
-    }
+    pipeline->text = copy_job_text(parser, start);
     return !parser->failed;
 }
 
-// read pipelines separated by a semicolon or background operator
+// keep conditional pipelines together so a background operator applies to the whole chain
+static int parse_chain(struct parser *parser, struct command_chain *chain)
+{
+    size_t start = parser->tokens[parser->position].start;
+    enum run_condition condition = RUN_ALWAYS;
+    while (!parser->failed)
+    {
+        struct pipeline pipeline = {0};
+        if (!parse_pipeline(parser, &pipeline))
+        {
+            free_pipeline(&pipeline);
+            return 0;
+        }
+        pipeline.condition = condition;
+        if (!append_item((void **)&chain->pipelines, &chain->count, sizeof(pipeline), &pipeline))
+        {
+            free_pipeline(&pipeline);
+            parser->failed = 1;
+            return 0;
+        }
+
+        enum token_type type = peek(parser);
+        if (type == TOK_AND)
+        {
+            condition = RUN_IF_SUCCESS;
+        }
+        else if (type == TOK_OR)
+        {
+            condition = RUN_IF_FAILURE;
+        }
+        else
+        {
+            break;
+        }
+        parser->position++;
+    }
+    chain->text = copy_job_text(parser, start);
+    return !parser->failed;
+}
+
+// read chains separated by a semicolon or background operator
 static struct script *parse_sequence(struct parser *parser, int in_group)
 {
     struct script *script = calloc(1, sizeof(*script));
@@ -442,21 +608,21 @@ static struct script *parse_sequence(struct parser *parser, int in_group)
     }
     while (peek(parser) != TOK_END && !(in_group && peek(parser) == TOK_CLOSE))
     {
-        struct pipeline pipeline = {0};
-        if (!parse_pipeline(parser, &pipeline))
+        struct command_chain chain = {0};
+        if (!parse_chain(parser, &chain))
         {
-            free_pipeline(&pipeline);
+            free_chain(&chain);
             free_script(script);
             return NULL;
         }
         enum token_type type = peek(parser);
         if (type == TOK_BACKGROUND)
         {
-            pipeline.background = 1;
+            chain.background = 1;
         }
-        if (!append_item((void **)&script->pipelines, &script->count, sizeof(pipeline), &pipeline))
+        if (!append_item((void **)&script->chains, &script->count, sizeof(chain), &chain))
         {
-            free_pipeline(&pipeline);
+            free_chain(&chain);
             parser->failed = 1;
             free_script(script);
             return NULL;

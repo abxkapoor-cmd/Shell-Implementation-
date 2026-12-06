@@ -345,6 +345,11 @@ static struct expanded_command *expand_pipeline(const struct pipeline *pipeline)
         }
         for (size_t j = 0; j < command->redirection_count; j++)
         {
+            // copying a stream uses a descriptor number rather than a filename
+            if (command->redirections[j].type == REDIR_DUP)
+            {
+                continue;
+            }
             char **names = NULL;
             size_t count = 0;
             if (!expand_word(&command->redirections[j].filename, &names, &count) || count != 1)
@@ -368,19 +373,30 @@ static int apply_redirections(const struct command *command,
     for (size_t i = 0; i < command->redirection_count; i++)
     {
         enum redirection_type type = command->redirections[i].type;
+        int target = command->redirections[i].target_fd;
+
+        // copying happens here so the order of redirects still matters
+        if (type == REDIR_DUP)
+        {
+            int source = command->redirections[i].source_fd;
+            if (dup2(source, target) == -1)
+            {
+                perror("s3: duplicate stream");
+                return 0;
+            }
+            continue;
+        }
+
         int flags;
-        int target;
 
         // choose which stream to replace and how to open the file
         if (type == REDIR_IN)
         {
             flags = O_RDONLY;
-            target = STDIN_FILENO;
         }
         else
         {
             flags = O_WRONLY | O_CREAT;
-            target = STDOUT_FILENO;
             if (type == REDIR_APPEND)
             {
                 flags |= O_APPEND;
@@ -414,25 +430,25 @@ static int apply_redirections(const struct command *command,
 // run a builtin in the main shell and restore its input and output afterwards
 static int parent_builtin(const struct command *command, const struct expanded_command *expanded)
 {
-    int saved[2] = {-1, -1};
+    // one slot each for standard input standard output and standard error
+    int saved[3] = {-1, -1, -1};
     fflush(NULL);
     if (command->redirection_count)
     {
         // keep copies so the prompt can use the terminal again afterwards
-        saved[0] = dup(STDIN_FILENO);
-        saved[1] = dup(STDOUT_FILENO);
-        if (saved[0] == -1 || saved[1] == -1)
+        for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++)
         {
-            perror("s3: save standard streams");
-            if (saved[0] != -1)
+            // keep the saved copies above the stream numbers we allow redirects to use
+            saved[fd] = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            if (saved[fd] == -1)
             {
-                close(saved[0]);
+                perror("s3: save standard streams");
+                for (int previous = STDIN_FILENO; previous < fd; previous++)
+                {
+                    close(saved[previous]);
+                }
+                return 1;
             }
-            if (saved[1] != -1)
-            {
-                close(saved[1]);
-            }
-            return 1;
         }
     }
     int result = 1;
@@ -441,8 +457,8 @@ static int parent_builtin(const struct command *command, const struct expanded_c
         result = execute_builtin(expanded->args, expanded->arg_count);
     }
     fflush(NULL);
-    // put back standard input and standard output after the builtin
-    for (int i = 0; i < 2; i++)
+    // put back all three streams after the builtin
+    for (int i = STDIN_FILENO; i <= STDERR_FILENO; i++)
     {
         if (saved[i] == -1)
         {
@@ -457,6 +473,7 @@ static int parent_builtin(const struct command *command, const struct expanded_c
     }
     clearerr(stdin);
     clearerr(stdout);
+    clearerr(stderr);
     return result;
 }
 
@@ -715,7 +732,64 @@ static int execute_pipeline(const struct pipeline *pipeline)
     return result;
 }
 
-// run each pipeline in order until we exit or press ctrl c
+// check the last result before running the next pipeline in this chain
+static int execute_chain(const struct command_chain *chain)
+{
+    int result = shell_state.last_status;
+    for (size_t i = 0; i < chain->count; i++)
+    {
+        if (shell_state.exit_requested || shell_state.interrupted)
+        {
+            break;
+        }
+        const struct pipeline *pipeline = &chain->pipelines[i];
+        if (pipeline->condition == RUN_IF_SUCCESS && result != 0)
+        {
+            continue;
+        }
+        if (pipeline->condition == RUN_IF_FAILURE && result == 0)
+        {
+            continue;
+        }
+
+        // skipped commands never expand wildcards or open redirect files
+        jobs_reap();
+        result = execute_pipeline(pipeline);
+        shell_state.last_status = result;
+    }
+    return result;
+}
+
+// use one background job for the whole chain rather than just its last command
+static int execute_background_chain(const struct command_chain *chain)
+{
+    if (chain->count == 1)
+    {
+        struct pipeline pipeline = chain->pipelines[0];
+        pipeline.background = 1;
+        return execute_pipeline(&pipeline);
+    }
+
+    // the child runs a foreground copy of the chain inside its own process group
+    struct command_chain foreground_chain = *chain;
+    foreground_chain.background = 0;
+
+    struct script group = {0};
+    group.chains = &foreground_chain;
+    group.count = 1;
+
+    struct command command = {0};
+    command.group = &group;
+
+    struct pipeline pipeline = {0};
+    pipeline.commands = &command;
+    pipeline.command_count = 1;
+    pipeline.background = 1;
+    pipeline.text = chain->text;
+    return execute_pipeline(&pipeline);
+}
+
+// run each chain in order until we exit or press ctrl c
 static int execute_script(const struct script *script)
 {
     int result = shell_state.last_status;
@@ -725,8 +799,15 @@ static int execute_script(const struct script *script)
         {
             break;
         }
-        jobs_reap();
-        result = execute_pipeline(&script->pipelines[i]);
+        const struct command_chain *chain = &script->chains[i];
+        if (chain->background)
+        {
+            result = execute_background_chain(chain);
+        }
+        else
+        {
+            result = execute_chain(chain);
+        }
         shell_state.last_status = result;
     }
     return result;
