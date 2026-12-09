@@ -219,7 +219,7 @@ gcc *.c -o s3 -lreadline
 The build is warning-free under `-Wall -Wextra -Wpedantic`.
 
 ## Individual contributions
-Despite us splitting up the workload, we discussed all of the concepts together and our implementations. The below simply corresponds to the commits of each person.
+We split the implementation up, but discussed all the concepts and each other's code together. The lists below are just who committed what.
 **Abhi Kapoor**
 - Set up the repo, the CMake build and the GitHub Actions check
 - Running basic commands (`launch_program` and `child`)
