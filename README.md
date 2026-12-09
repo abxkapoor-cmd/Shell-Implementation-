@@ -220,6 +220,7 @@ The build is warning-free under `-Wall -Wextra -Wpedantic`.
 
 ## Individual contributions
 We split the implementation up, but discussed all the concepts and each other's code together. The lists below are just who committed what.
+
 **Abhi Kapoor**
 - Set up the repo, the CMake build and the GitHub Actions check
 - Running basic commands (`launch_program` and `child`)
