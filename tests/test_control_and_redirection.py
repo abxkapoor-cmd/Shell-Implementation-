@@ -190,7 +190,27 @@ with tempfile.TemporaryDirectory() as directory:
         terminal.send(b"\x1a")
         assert b"Stopped" in terminal.expect(b"s3]$ ")
         terminal.command("bg")
-        assert b"Running" in terminal.command("jobs")
+        output = terminal.command("jobs")
+        assert b"Running" in output, output
+        terminal.send(b"fg\n")
+        terminal.wait_for(lambda: os.tcgetpgrp(terminal.fd) != terminal.pid)
+        terminal.send(b"\x03")
+        output = terminal.expect(b"s3]$ ")
+        assert b"\r\nSHOULD_NOT_RUN\r\n" not in output, output
+        terminal.check_alive()
+        passed += 1
+
+        # repeated stop/resume must not finish a chain or run its success branch
+        terminal.command("sleep 30 && echo SHOULD_NOT_RUN &")
+        for _ in range(8):
+            terminal.send(b"fg\n")
+            terminal.wait_for(lambda: os.tcgetpgrp(terminal.fd) != terminal.pid)
+            terminal.send(b"\x1a")
+            output = terminal.expect(b"s3]$ ")
+            assert b"Stopped" in output, output
+            terminal.command("bg")
+            output = terminal.command("jobs")
+            assert b"Running" in output, output
         terminal.send(b"fg\n")
         terminal.wait_for(lambda: os.tcgetpgrp(terminal.fd) != terminal.pid)
         terminal.send(b"\x03")

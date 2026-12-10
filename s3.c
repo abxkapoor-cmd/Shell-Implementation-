@@ -481,7 +481,8 @@ static int execute_script(const struct script *script);
 
 // set up one child process before running its command
 static void execute_child(const struct command *command, const struct expanded_command *expanded,
-                          int start_pipe[2], int previous_pipe_read, int next_pipe[2], pid_t pgid,
+                          int start_pipe[2], int ready_pipe[2], int previous_pipe_read,
+                          int next_pipe[2], pid_t pgid,
                           int new_process_group, int background, int first_command)
 {
     if (new_process_group && setpgid(0, pgid) == -1)
@@ -490,6 +491,7 @@ static void execute_child(const struct command *command, const struct expanded_c
     }
     jobs_restore_child_signals();
     close(start_pipe[1]);
+    close(ready_pipe[0]);
 
     // read from the previous pipe if this is not the first command
     if (previous_pipe_read != -1)
@@ -524,6 +526,19 @@ static void execute_child(const struct command *command, const struct expanded_c
     if (next_pipe[0] != -1)
     {
         close(next_pipe[0]);
+    }
+
+    // tell the parent our signal handlers and pipe connections are ready
+    char ready = 1;
+    ssize_t written;
+    do
+    {
+        written = write(ready_pipe[1], &ready, 1);
+    } while (written == -1 && errno == EINTR);
+    close(ready_pipe[1]);
+    if (written != 1)
+    {
+        _exit(1);
     }
 
     // wait until the parent has set up the job and given it the terminal
@@ -606,6 +621,16 @@ static int execute_pipeline(const struct pipeline *pipeline)
         free_expanded(expanded, pipeline);
         return 1;
     }
+    int ready_pipe[2];
+    if (pipe(ready_pipe) == -1)
+    {
+        perror("s3: pipeline readiness");
+        close(start_pipe[0]);
+        close(start_pipe[1]);
+        free(pids);
+        free_expanded(expanded, pipeline);
+        return 1;
+    }
     int new_process_group = shell_state.interactive || pipeline->background;
     pid_t pgid = getpgrp();
     if (new_process_group)
@@ -643,8 +668,9 @@ static int execute_pipeline(const struct pipeline *pipeline)
         }
         if (pid == 0)
         {
-            execute_child(&pipeline->commands[i], &expanded[i], start_pipe, previous_pipe_read,
-                          next_pipe, pgid, new_process_group, pipeline->background, i == 0);
+            execute_child(&pipeline->commands[i], &expanded[i], start_pipe, ready_pipe,
+                          previous_pipe_read, next_pipe, pgid, new_process_group,
+                          pipeline->background, i == 0);
         }
         if (new_process_group)
         {
@@ -680,6 +706,22 @@ static int execute_pipeline(const struct pipeline *pipeline)
         close(previous_pipe_read);
     }
     close(start_pipe[0]);
+    close(ready_pipe[1]);
+    // do not hand the terminal to children until all of them can receive signals
+    for (size_t i = 0; !failed && i < launched; i++)
+    {
+        char ready;
+        ssize_t received;
+        do
+        {
+            received = read(ready_pipe[0], &ready, 1);
+        } while (received == -1 && errno == EINTR);
+        if (received != 1)
+        {
+            failed = 1;
+        }
+    }
+    close(ready_pipe[0]);
     struct job *job = NULL;
     if (!failed)
     {

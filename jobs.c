@@ -383,7 +383,9 @@ int jobs_wait(struct job *job, int foreground, int resume)
     while (!jobs_completed(job) && !jobs_stopped(job))
     {
         int status;
-        pid_t pid = waitpid(-1, &status, WUNTRACED | WCONTINUED);
+        // the parent shell tracks group stops; a resumed subshell must keep waiting
+        int options = shell_state.subshell ? 0 : WUNTRACED | WCONTINUED;
+        pid_t pid = waitpid(-1, &status, options);
         if (pid > 0)
         {
             record_status(pid, status);

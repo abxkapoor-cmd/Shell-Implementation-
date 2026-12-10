@@ -123,7 +123,9 @@ with tempfile.TemporaryDirectory() as directory:
         assert b"HISTORY_MARKER" in output, output
         passed += 1
 
-        terminal.send(b"s3_completion_p\t\n")
+        terminal.send(b"s3_completion_p\t")
+        terminal.expect(b"s3_completion_probe ")
+        terminal.send(b"\n")
         terminal.expect(b"\r\nCOMMAND_COMPLETE_CONTENT\r\n")
         terminal.expect(b"s3]$ ")
         passed += 1
