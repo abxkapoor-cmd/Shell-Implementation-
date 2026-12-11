@@ -70,7 +70,23 @@ To run a single command without opening the prompt, use:
 ./build/s3 -c 'echo hello | cat'
 ```
 
-## 4. Try the core features
+## 4. Features Implemented
+
+All the core features in the assignment are fully implemented.
+
+| Section | Completed | Behaviour |
+| --- | --- | --- |
+| 1. Basic commands | Fully | The shell runs any normal program and passes arguments; an unknown command reports an error and leaves the shell running |
+| 2. Redirection | Fully | `>` sends output to a file<br>`>>` adds to the end of a file<br>`<` reads from a file |
+| 3. `cd` | Fully | `cd folder` to go into a folder<br>`cd` takes you home<br>`.` for here<br>`..` for up one<br>`cd -` for wherever you were before |
+| 4. Pipes | Fully | Pipelines of any length, redirection at either end, and a middle command redirecting to a file, which breaks the stream at that point |
+| 5. Batched commands | Fully | `;` puts several commands on one line and runs them one after another. A failure in one does not stop the rest |
+| 6. Subshells | Fully | Brackets run commands in a separate shell. `cd` and other state changes inside a subshell do not affect the parent; a subshell works inside a pipeline and inside a batch |
+| 7. Nested subshells | Fully | Brackets inside brackets, to any depth, including nested subshells inside a pipeline |
+
+Built-ins: `cd`, `exit`, `jobs`, `fg`, `bg`, `wait`, `history`.
+
+### Try the core features
 
 Start s3 from the repository folder. Enter each line separately:
 
@@ -104,13 +120,15 @@ cd demo
 printf 'pear\napple\n' > fruit.txt
 ```
 
+All the extensions below are fully completed (within the limits outlined under Additional Information):
+
 | Extension | What it does | Example inside s3 |
 | --- | --- | --- |
 | Combined redirection | Reads from one file and writes to another in the same command | `sort < fruit.txt > sorted.txt` |
 | Repeated redirection | Applies redirects from left to right | `echo hello > first.txt > second.txt` |
 | Error redirection | Sends errors to a file; `2>>` appends them | `ls missing-file 2> errors.txt` |
 | Stream duplication | Makes errors use the current output destination | `ls missing-file > combined.txt 2>&1` |
-| Conditional commands | `&&` continues after success; `||` continues after failure | `cat missing-file || echo "could not open file"` |
+| Conditional commands | `&&` continues after success; `\|\|` continues after failure | `cat missing-file \|\| echo "could not open file"` |
 | Globbing | Expands `*`, `?` and `[ab]` patterns to matching filenames | `printf '%s\n' *.txt` |
 | Background jobs | Runs a command or pipeline without waiting at the prompt | `sleep 30 &` |
 | Job control | Lists, stops, resumes and waits for jobs | `jobs`, `fg %1`, `bg %1`, `wait %1` |
@@ -163,7 +181,72 @@ a foreground job, including a pipeline. The shell retains control of the prompt.
 External exit codes are preserved. A pipeline returns its last command's status.
 `exit N` returns the requested status; plain `exit` uses the previous status.
 
-## Limits
+## 6. Design
+
+The code is split by job: `s3main.c` runs the main loop, `parser.c` turns a
+command line into a structure, `s3.c` runs it, `jobs.c` tracks jobs, and
+`input.c` handles the prompt, history and completion.
+
+**Parsing.** The whole line is read into a tree before anything runs:
+
+    script        -> parts separated by ;
+    command_chain -> pipelines joined by && or ||
+    pipeline      -> commands joined by |
+    command       -> words and redirects, or a group for a subshell
+    word          -> the text, plus its wildcard pattern
+
+A subshell is just a command whose group points to another script. Since a
+script contains chains, which contain pipelines, which contain commands, which
+can be groups again, nesting works to any depth without extra code for it.
+
+Each word keeps both its text and its pattern, which is how a quoted wildcard
+stays literal. The quotes are dealt with while reading the line, and the pattern
+records which characters were quoted, so expansion later knows which `*` the
+user meant as a wildcard.
+
+**Running commands.** The pipes are created in the parent, then the shell forks
+once per command. Each child applies its own redirects after the fork and before
+`execvp`, so changing a child's input or output cannot affect the shell. This is
+also why a `>` in the middle of a pipeline breaks the chain: that child's output
+goes to the file instead of the pipe, so the next command reads from a pipe
+nobody writes to.
+
+**Jobs and signals.** Each pipeline becomes one job, and all its processes share
+a process group, so a signal reaches the whole pipeline at once. The shell hands
+the terminal to a foreground job and takes it back when the job finishes or
+stops, saving that job's terminal settings so it resumes the way it was.
+
+The terminal is only handed over once every child has signalled that it is
+ready. Before that, a child still has the shell's signal settings, so a Ctrl+Z
+pressed at that moment would be ignored.
+
+When a job is stopped, only the main shell tracks it. A background chain such as
+`sleep 30 && echo done &` runs inside a subshell, and that subshell keeps waiting
+for its commands rather than treating a stopped command as finished, so stopping
+and resuming the job never runs the `echo` early.
+
+Signal handlers do no work themselves. They set a flag, and the normal code
+checks the flag when it is safe to. Doing real work inside a handler is a common
+source of bugs in shells.
+
+## 7. Testing
+
+The five suites run with the commands in section 2.
+
+| Suite | What it checks |
+| --- | --- |
+| `test_shell.py` | Basic commands, pipes, redirection, batches, subshells and long command lines, compared with Bash |
+| `test_extensions.py` | Globbing, quoted and escaped wildcards, background jobs with `wait`, exit codes and `cd`, compared with Bash |
+| `test_control_and_redirection.py` | `&&` and `\|\|` combinations, redirection order, and stopping and resuming background chains |
+| `test_job_control.py` | `&`, `jobs`, `fg`, `bg`, Ctrl+Z, history and tab completion |
+| `test_interrupts.py` | Ctrl+C at the prompt and during commands, including inside subshells |
+
+The suites that compare with Bash run the same input through both shells and
+check that the output and created files match. The interactive suites drive s3
+through a pseudo-terminal, which is the only way to test job control, since
+stopping jobs and handing over the terminal only work with a real terminal.
+
+## 8. Additional Information
 
 - A command line can contain at most 1023 bytes, excluding its final newline.
 - A simple command can have up to 127 words before wildcard expansion, including
@@ -177,9 +260,10 @@ External exit codes are preserved. A pipeline returns its last command's status.
 - `fg`, `bg` and `wait` operate on jobs owned by the main shell. `wait` takes job
   IDs, rather than arbitrary process IDs.
 
-## Contributions
+## 9. Individual Contributions
 
 Abhi set up the repository, build and initial CI, implemented basic commands,
 batches and subshells, and added their tests. Ansh implemented redirection, `cd`,
 pipelines, Mac compatibility fixes, input and signal handling, the extensions,
 and their tests. We discussed the concepts and reviewed each other's code.
+
